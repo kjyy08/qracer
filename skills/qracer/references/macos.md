@@ -41,7 +41,7 @@ qracer prepare --adapter macos --target bundle_id=<id> --wait-for-app 20     # w
 
 ## Safety guards and observation
 
-- Before and after every action, the foreground app, keyboard focus, target window Z-order, cursor and global input count are measured (`detail.guard`). If the target takes the foreground or focus, the result is `focus_disturbed`; if a background target window rises above the owner's foreground window, `window_raised`; if global input leaks, `global_input_leaked`; if the cursor moves more than 1 pt, `pointer_disturbed`. If `input_watch` is only `mouse`, the global input count for key input is `null` (it is not written as 0).
+- Before and after every action, the foreground app (resolved in-process via `AXFocusedApplication` and `CGWindowListCopyWindowInfo`, falling back to `lsappinfo` only on disagreement or missing AX focus), keyboard focus, target window Z-order, cursor and global input count are measured (`detail.guard`). If the target takes the foreground or focus, the result is `focus_disturbed`; if a background target window rises above the owner's foreground window, `window_raised`; if global input leaks, `global_input_leaked`; if the cursor moves more than 1 pt, `pointer_disturbed`. All post-action guard failures record `action_dispatched: true`, `phase: "post_action_guard"`, `retry: "observe_only"`, and field-redacted `detail`. If `input_watch` is only `mouse`, the global input count for key input is `null` (it is not written as 0).
 - An empty snapshot or a collapsed Flutter tree is read once more after toggling the accessibility attributes off and on. If it is still collapsed, the result is `tree_collapsed`; a 40–50% drop is `tree_shrunk` (warning table in `--reference errors`).
 - A fully covered Flutter window may give stale frames and accessibility values (`observation_stale`). A minimized window yields `window_minimized`. A window-scoped session looks only at that window; a whole-app session without a window selector fails if any window is minimized. Actions already sent are not resent.
 - A window-scoped (`window=`) session pins the window by its initial `CGWindowID` and also sees only that window's sheets, menus and popovers.
@@ -70,4 +70,6 @@ timeout_ms = 15000
 # cursor_overlay = true
 # cursor_overlay_in_recordings = false
 # annotate_shots = true       # writes a separate image with the target marked
+# cursor_travel_ms = 0        # optional travel cap (0..=1000 ms; 0 skips delay, keeps final mouseMoved)
+# focus_settle_ms = 75        # optional post-action guard settle override (0..=1000 ms; default adaptive 50/75/150 ms)
 ```

@@ -33,3 +33,13 @@ Read the three states separately; never merge them into a single "success" in a 
 
 - If the image is identical to the previous `shot` (same SHA-256), the result and metadata get `unchanged_since: sN`. In the report, distinguish whether the screen did not change or the image is stale.
 - If no new frame arrives or the image is black, a `stale` note and the reason are recorded. Identical pixels are not evidence of the current screen.
+
+## Latency and safety aggregation
+
+Every session step records monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/`act_batch`), matching the CLI reply identically. Aggregate one or more bundles or an evidence root directory with:
+
+```sh
+qracer evidence stats <bundle-or-root...> --json
+```
+
+This reports per-surface and per-op `p50_ms`/`p95_ms`/`p99_ms`, `tps`, verdict/effect distributions, `observation_uncertain` rate, non-interference guard metrics, system capture indicator counts, and manifest integrity verification.

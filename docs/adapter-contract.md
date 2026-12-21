@@ -576,6 +576,8 @@ exactly one running instance (else `invalid_args` listing the pids).
 | `cursor_overlay` | `true` | show a virtual cursor where qracer points and clicks |
 | `cursor_overlay_in_recordings` | `false` | legacy panel sharing hint; does not control third-party recording filters |
 | `annotate_shots` | `true` | also write each shot with the last pointer position marked (below) |
+| `cursor_travel_ms` | `null` (90–280 ms) | optional cap in ms for virtual cursor travel (`0` skips travel delay while still sending the final `mouseMoved`; max 1000) |
+| `focus_settle_ms` | `null` (adaptive) | optional override in ms for post-action focus/Z-order settle wait (default: 50 ms semantic, 75 ms steady background Flutter, 150 ms other targeted input; max 1000) |
 
 Launch: only `/usr/bin/open -g -n [-j] (-b <id> | <path>) [--args ...]`, so
 the app never comes to the foreground; the new process is found by its
