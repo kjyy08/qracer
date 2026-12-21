@@ -128,25 +128,7 @@ impl Drop for InvalidateAfter {
     }
 }
 
-/// `detail` without the field values it read back: after a person used the
-/// app they may hold what the person typed. Only their length is kept.
-fn without_field_values(mut detail: Value) -> Value {
-    if let Some(fields) = detail.as_object_mut() {
-        for key in ["value", "value_after", "value_before", "actual"] {
-            let Some(value) = fields.get_mut(key) else {
-                continue;
-            };
-            if value.is_null() {
-                continue;
-            }
-            *value = match value.as_str() {
-                Some(text) => json!({"redacted": true, "chars": text.chars().count()}),
-                None => json!({"redacted": true}),
-            };
-        }
-    }
-    detail
-}
+use crate::policy::without_field_values;
 
 /// A failed step on the AX thread: an AXError code (mapped on the async
 /// side, after checking the process) or a finished error.
@@ -912,7 +894,7 @@ impl MacosAdapter {
         let disturbance =
             policy::disturbance(stamp.pid, &before, &after, guard::coverage()).for_op(op);
         detail["guard"] = disturbance.evidence.clone();
-        if let Err(error) = disturbance.check(op) {
+        if let Err(error) = disturbance.check_after_dispatch(op, detail.clone()) {
             self.note(json!({"focus_guard": disturbance.evidence, "op": op}));
             return Err(error);
         }

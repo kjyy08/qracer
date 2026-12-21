@@ -688,3 +688,190 @@ pub(super) fn fingerprint_error(mut error: Error, dispatched: bool) -> Error {
     });
     error
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qracer_core::adapter::{ActOutcome, CleanupOutcome, PrepareOutcome, Shot, Snapshot};
+    use qracer_core::fake_adapter::{BUTTON_NEW, FakeAdapter, TEXTBOX_TITLE};
+    use qracer_core::protocol::AdapterSpec;
+
+    struct PostGuardFailingAdapter;
+
+    #[async_trait::async_trait]
+    impl Adapter for PostGuardFailingAdapter {
+        fn describe(&self) -> AdapterInfo {
+            FakeAdapter.describe()
+        }
+        async fn prepare(&self, req: PrepareRequest) -> Result<PrepareOutcome> {
+            FakeAdapter.prepare(req).await
+        }
+        async fn snapshot(&self, req: SnapshotRequest) -> Result<Snapshot> {
+            FakeAdapter.snapshot(req).await
+        }
+        async fn act(&self, req: ActRequest) -> Result<ActOutcome> {
+            if req.op == ActionOp::SetValue {
+                let value = req.value.clone().unwrap_or_default();
+                return Err(Error::adapter_failed(
+                    "set-value: the target window rose above the owner's frontmost window",
+                )
+                .with_details(json!({
+                    "reason": "window_raised",
+                    "action_dispatched": true,
+                    "phase": "post_action_guard",
+                    "retry": "observe_only",
+                    "guard": {
+                        "frontmost": {"before": 3, "after": 3},
+                        "key_focus": {"before": 3, "after": 3},
+                        "pointer_moved_px": 0.0,
+                        "global_input_events": 0,
+                        "input_watch": "mouse_and_keyboard",
+                        "input_watch_covers_op": true,
+                        "window_raised": true,
+                        "window_order": {
+                            "overtaken_frontmost_windows": [300],
+                            "raised_target_windows": [700]
+                        }
+                    },
+                    "detail": {
+                        "cleared_by": "end_then_select_to_start",
+                        "value_after": {"redacted": true, "chars": value.chars().count()},
+                        "set_focus_guard": {"window_raised": true}
+                    }
+                })));
+            }
+            FakeAdapter.act(req).await
+        }
+        async fn screenshot(&self, req: ShotRequest) -> Result<Shot> {
+            FakeAdapter.screenshot(req).await
+        }
+        async fn cleanup(&self, req: CleanupRequest) -> Result<CleanupOutcome> {
+            FakeAdapter.cleanup(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn post_action_guard_error_preserves_dispatch_and_withholds_secret_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared("fake", Arc::new(PostGuardFailingAdapter));
+        let table = SessionTable::new(registry, temp.path().to_owned());
+
+        let secret = "SUPER-SECRET-GUARD-77";
+        for (secure, target) in [
+            (false, json!({"app": "plain"})),
+            (true, json!({"app": "secure", "secure_title": true})),
+        ] {
+            let prepared = table
+                .prepare(PrepareParams {
+                    checks: None,
+                    feature_map: None,
+                    adapter: AdapterSpec {
+                        name: "fake".into(),
+                        kind: "fake".into(),
+                        config: json!({}),
+                    },
+                    target,
+                    feature_id: None,
+                    scene_id: None,
+                    evidence_dir: None,
+                    wait_for_app_ms: None,
+                    defaults: None,
+                    link_session: None,
+                    sandbox: None,
+                    sandbox_up: None,
+                })
+                .await
+                .unwrap();
+            let session = prepared.session;
+            table
+                .snapshot(SnapshotParams {
+                    session: session.clone(),
+                    max_nodes: None,
+                    depth: None,
+                    diff: false,
+                    scope: None,
+                    scene: None,
+                })
+                .await
+                .unwrap();
+            table
+                .act(ActParams {
+                    element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                    op: ActionOp::Press,
+                    ..act_params(session.clone())
+                })
+                .await
+                .unwrap();
+            let snap = table
+                .snapshot(SnapshotParams {
+                    session: session.clone(),
+                    max_nodes: None,
+                    depth: None,
+                    diff: false,
+                    scope: None,
+                    scene: None,
+                })
+                .await
+                .unwrap();
+            let error = table
+                .act(ActParams {
+                    element_ref: Some(format!("@{}:e{TEXTBOX_TITLE}", snap.generation)),
+                    op: ActionOp::SetValue,
+                    value: Some(secret.into()),
+                    ..act_params(session.clone())
+                })
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.details["reason"], "window_raised");
+            assert_eq!(error.details["action_dispatched"], true);
+            assert_eq!(error.details["phase"], "post_action_guard");
+            assert_eq!(error.details["retry"], "observe_only");
+            assert_eq!(
+                error.details["guard"]["window_raised"], true,
+                "guard.window_raised must survive even when secure={secure}: {error:?}"
+            );
+            assert_eq!(
+                error.details["guard"]["window_order"]["raised_target_windows"],
+                json!([700]),
+                "raised_target_windows must survive even when secure={secure}: {error:?}"
+            );
+            assert_eq!(
+                error.details["detail"]["set_focus_guard"]["window_raised"], true,
+                "set_focus_guard must survive even when secure={secure}: {error:?}"
+            );
+            let err_json = serde_json::to_string(&error).unwrap();
+            assert!(
+                !err_json.contains(secret),
+                "error leaked secret: {err_json}"
+            );
+
+            let steps_text =
+                std::fs::read_to_string(Path::new(&prepared.evidence_dir).join("steps.jsonl"))
+                    .unwrap();
+            if secure {
+                assert!(
+                    !steps_text.contains(secret),
+                    "steps.jsonl leaked secret: {steps_text}"
+                );
+            }
+            let steps =
+                qracer_core::evidence::read_steps(Path::new(&prepared.evidence_dir)).unwrap();
+            let last = steps.last().unwrap();
+            let recorded_err = last.result.error.as_ref().unwrap();
+            assert_eq!(recorded_err.details["action_dispatched"], true);
+            assert_eq!(recorded_err.details["phase"], "post_action_guard");
+            assert_eq!(recorded_err.details["retry"], "observe_only");
+            assert_eq!(recorded_err.details["guard"]["window_raised"], true);
+
+            table
+                .cleanup(CleanupParams {
+                    session: Some(session),
+                    all: false,
+                })
+                .await
+                .unwrap();
+        }
+    }
+}

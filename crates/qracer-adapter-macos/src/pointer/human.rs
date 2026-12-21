@@ -157,8 +157,12 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     Err(reason) => return fallback(world, job, &reason, what),
                 }
             }
-            let ax_focus =
-                clicked.is_some() && job.toolkit == Toolkit::Flutter && set_focus(&el, what)?;
+            let (ax_focus, set_focus_guard) =
+                if clicked.is_some() && job.toolkit == Toolkit::Flutter {
+                    focus_flutter_after_click(world, &el, job.pid, what)?
+                } else {
+                    (false, None)
+                };
             let pid = job.pid;
             let (cleared_by, length) = if job.toolkit == Toolkit::Flutter {
                 // Posted cmd+a does not select in a Flutter field, and its
@@ -240,6 +244,9 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
             if ax_focus {
                 detail["ax_focus_after_click"] = json!(AX_FOCUS_NOTE);
             }
+            if let Some(guard_diag) = set_focus_guard {
+                detail["set_focus_guard"] = guard_diag;
+            }
             if let Some(clicked) = clicked {
                 detail["click"] = clicked.detail;
             }
@@ -264,8 +271,12 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     Err(reason) => return fallback(world, job, &reason, what),
                 }
             }
-            let ax_focus =
-                clicked.is_some() && job.toolkit == Toolkit::Flutter && set_focus(&el, what)?;
+            let (ax_focus, set_focus_guard) =
+                if clicked.is_some() && job.toolkit == Toolkit::Flutter {
+                    focus_flutter_after_click(world, &el, job.pid, what)?
+                } else {
+                    (false, None)
+                };
             let value = job.value.clone().unwrap_or_default();
             let (mut detail, activation) = keys_on(world, job, ActionOp::TypeText, &value)?;
             used = activation.used.or(used);
@@ -274,6 +285,9 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
             }
             if ax_focus {
                 detail["ax_focus_after_click"] = json!(AX_FOCUS_NOTE);
+            }
+            if let Some(guard_diag) = set_focus_guard {
+                detail["set_focus_guard"] = guard_diag;
             }
             Ok(human(
                 detail,
@@ -314,6 +328,26 @@ fn text_reader(pid: i32, element: &CFRetained<AXUIElement>) -> CFRetained<AXUIEl
 /// Why a Flutter field clicked by the human path is also focused through
 /// accessibility: only then does it report its value and selection there.
 const AX_FOCUS_NOTE: &str = "Flutter reports a field's text and selection to accessibility only when it is focused through it";
+
+/// Applies `AXFocused = true` after clicking a Flutter text field and captures
+/// a Z-order diagnostic immediately before and after so any window raise can
+/// be attributed to `set_focus` versus later key events.
+fn focus_flutter_after_click(
+    world: &World,
+    el: &CFRetained<AXUIElement>,
+    pid: i32,
+    what: &str,
+) -> Step<(bool, Option<Value>)> {
+    let win_id = window_of(el, what).ok().and_then(|w| ax::window_id(&w));
+    let front_before = world.frontmost_pid();
+    let before_focus = guard::read_for_target(front_before, front_before, pid, win_id);
+    let focused_now = set_focus(el, what)?;
+    let front_after = world.frontmost_pid();
+    let after_focus = guard::read_for_target(front_after, front_after, pid, win_id);
+    let diag =
+        focused_now.then(|| policy::set_focus_guard_diagnostic(pid, &before_focus, &after_focus));
+    Ok((focused_now, diag))
+}
 
 /// How long the field may take to show the value it was given.
 const SETTLE_WAIT: Duration = Duration::from_millis(600);

@@ -352,6 +352,76 @@ impl Disturbance {
         }
         Ok(())
     }
+
+    /// Like [`Self::check`], for an action whose input was already delivered:
+    /// records `action_dispatched: true`, `phase: "post_action_guard"`,
+    /// `retry: "observe_only"`, and the adapter detail with field values
+    /// redacted so callers never resend an already-dispatched action.
+    pub fn check_after_dispatch(&self, op: ActionOp, detail: Value) -> Result<()> {
+        match self.check(op) {
+            Ok(()) => Ok(()),
+            Err(mut error) => {
+                error.details["action_dispatched"] = json!(true);
+                error.details["phase"] = json!("post_action_guard");
+                error.details["retry"] = json!("observe_only");
+                error.details["detail"] = without_field_values(detail);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// `detail` without the field values it read back: after a person used the
+/// app or a post-action guard failed they may hold sensitive text. Only
+/// character lengths are kept, recursively across nested objects and arrays.
+pub fn without_field_values(mut detail: Value) -> Value {
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for (key, item) in fields.iter_mut() {
+                    if matches!(
+                        key.as_str(),
+                        "value" | "value_after" | "value_before" | "actual" | "text"
+                    ) {
+                        if item.is_null() {
+                            continue;
+                        }
+                        *item = match item.as_str() {
+                            Some(text) => {
+                                json!({"redacted": true, "chars": text.chars().count()})
+                            }
+                            None => json!({"redacted": true}),
+                        };
+                    } else {
+                        redact(item);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    redact(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    redact(&mut detail);
+    detail
+}
+
+/// Compact Z-order and focus diagnostic around an internal `AXFocused` write
+/// (such as Flutter `set-value` calling `set_focus` after clicking), so any
+/// window raise can be isolated to the exact sub-step.
+pub fn set_focus_guard_diagnostic(target: i32, before: &Reading, after: &Reading) -> Value {
+    let d = disturbance(target, before, after, None);
+    json!({
+        "window_raised": d.window_raised,
+        "front_switched": d.front_switched,
+        "focus_taken": d.focus_taken,
+        "frontmost": d.evidence["frontmost"],
+        "overtaken_frontmost_windows": d.evidence["window_order"]["overtaken_frontmost_windows"],
+        "raised_target_windows": d.evidence["window_order"]["raised_target_windows"],
+    })
 }
 
 /// The table for the permissions this process has now. Every
@@ -921,5 +991,125 @@ mod tests {
         let error = Permission::ScreenRecording.denied(exe);
         assert_eq!(error.details["permission"], "screen_recording");
         assert!(error.message.contains("Screen & System Audio Recording"));
+    }
+
+    #[test]
+    fn post_action_guard_preserves_dispatch_phase_retry_and_redacted_detail() {
+        let secret = "TOP-SECRET-VALUE-99";
+        let detail = json!({
+            "cleared_by": "end_then_select_to_start",
+            "value_after": secret,
+            "actual": secret,
+            "value_before": null,
+            "click": {"window_number": 700, "value": secret},
+            "verified": true,
+        });
+        let below = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: false,
+                windows_above_target: 1,
+                frontmost_windows_above_target: vec![300],
+                frontmost_windows_below_target: vec![],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![300],
+                    frontmost_windows_below: vec![],
+                }],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+        let raised = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: true,
+                windows_above_target: 0,
+                frontmost_windows_above_target: vec![],
+                frontmost_windows_below_target: vec![300],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![],
+                    frontmost_windows_below: vec![300],
+                }],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+
+        let cases = [
+            (
+                "window_raised",
+                disturbance(7, &below, &raised, Some("mouse_and_keyboard")),
+            ),
+            (
+                "focus_disturbed",
+                disturbance(
+                    7,
+                    &reading(3, 3, (0.0, 0.0), 0),
+                    &reading(7, 7, (0.0, 0.0), 0),
+                    Some("mouse_and_keyboard"),
+                ),
+            ),
+            (
+                "global_input_leaked",
+                disturbance(
+                    7,
+                    &reading(3, 3, (0.0, 0.0), 0),
+                    &reading(3, 3, (0.0, 0.0), 1),
+                    Some("mouse_and_keyboard"),
+                ),
+            ),
+            (
+                "pointer_disturbed",
+                disturbance(
+                    7,
+                    &reading(3, 3, (0.0, 0.0), 0),
+                    &reading(3, 3, (50.0, 0.0), 0),
+                    Some("mouse_and_keyboard"),
+                ),
+            ),
+        ];
+
+        for (expected_reason, d) in cases {
+            let error = d
+                .check_after_dispatch(ActionOp::SetValue, detail.clone())
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::AdapterFailed, "{expected_reason}");
+            assert_eq!(error.details["reason"], expected_reason);
+            assert_eq!(
+                error.details["action_dispatched"], true,
+                "{expected_reason}"
+            );
+            assert_eq!(
+                error.details["phase"], "post_action_guard",
+                "{expected_reason}"
+            );
+            assert_eq!(error.details["retry"], "observe_only", "{expected_reason}");
+            assert_eq!(
+                error.details["detail"]["cleared_by"],
+                "end_then_select_to_start"
+            );
+            assert_eq!(
+                error.details["detail"]["value_after"],
+                json!({"redacted": true, "chars": secret.chars().count()})
+            );
+            assert_eq!(
+                error.details["detail"]["click"]["value"],
+                json!({"redacted": true, "chars": secret.chars().count()})
+            );
+            let serialized = serde_json::to_string(&error).unwrap();
+            assert!(
+                !serialized.contains(secret),
+                "{expected_reason} leaked secret: {serialized}"
+            );
+        }
+
+        let diag = set_focus_guard_diagnostic(7, &below, &raised);
+        assert_eq!(diag["window_raised"], true);
+        assert_eq!(diag["overtaken_frontmost_windows"], json!([300]));
+        assert_eq!(diag["raised_target_windows"], json!([700]));
+        let calm = set_focus_guard_diagnostic(7, &below, &below);
+        assert_eq!(calm["window_raised"], false);
     }
 }
