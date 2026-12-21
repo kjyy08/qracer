@@ -33,6 +33,8 @@ pub struct PrepareReply {
     pub sandbox: Option<crate::sandbox::SandboxSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub struct SnapshotReply {
     pub diff: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +107,8 @@ pub struct WaitReply {
     pub condition: ConditionReply,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,6 +228,8 @@ pub struct ShotReply {
     pub copied_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +243,8 @@ pub struct TabReply {
     /// screenshots taken before are stale.
     pub generation: u64,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,6 +269,8 @@ pub struct CleanupEntry {
     /// The sandbox this session owned, ended with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<crate::sandbox::SandboxDownEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 impl CleanupEntry {
@@ -274,6 +286,7 @@ impl CleanupEntry {
             error: None,
             evidence_error: None,
             sandbox: None,
+            timing_ms: None,
         }
     }
 
@@ -307,6 +320,8 @@ pub struct ResumeReply {
     pub detail: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_ms: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

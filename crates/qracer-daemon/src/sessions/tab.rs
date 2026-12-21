@@ -14,6 +14,7 @@ impl SessionTable {
         session.finish_interrupted_action();
         let request = serde_json::to_value(&params).unwrap_or_default();
         let ts_start = now();
+        let step_started = Instant::now();
         // A recording keeps capturing the page it started on, so a switch
         // would put the actions on one tab over the video of another. The
         // adapter is not called; listing stays allowed.
@@ -35,6 +36,16 @@ impl SessionTable {
             session.moved_target();
         }
         let generation = session.observation.generation();
+        let timing_ms = json!({"total": step_started.elapsed().as_millis() as u64});
+        let detail = match result.as_ref().ok().map(|report| json!(report)) {
+            Some(mut value) => {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("timing_ms".into(), timing_ms.clone());
+                }
+                Some(value)
+            }
+            None => Some(json!({"timing_ms": timing_ms})),
+        };
         let step = session.step(
             "tab",
             request,
@@ -43,7 +54,7 @@ impl SessionTable {
             StepFields {
                 generation: Some(generation),
                 foreground_switched: result.as_ref().ok().map(|report| report.activated),
-                detail: result.as_ref().ok().map(|report| json!(report)),
+                detail,
                 ..StepFields::default()
             },
         );
@@ -57,6 +68,7 @@ impl SessionTable {
             activated: report.activated,
             generation,
             seq,
+            timing_ms: Some(timing_ms),
         })
     }
 }

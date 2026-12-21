@@ -8,16 +8,23 @@ impl SessionTable {
         session.finish_interrupted_action();
         let request = serde_json::to_value(&params).unwrap_or_default();
         let ts_start = now();
+        let step_started = Instant::now();
         let previous = session
             .previous_tree()
             .map(|root| (session.observation.generation(), root));
+        let adapter_started = Instant::now();
         let (generation, result) = session
             .observe(params.max_nodes, params.depth, params.scope, true)
             .await;
+        let adapter_ms = adapter_started.elapsed().as_millis() as u64;
         let artifacts: Vec<String> = match &result {
             Ok(observed) => observed.artifact.iter().cloned().collect(),
             Err(_) => vec![],
         };
+        let timing_ms = json!({
+            "total": step_started.elapsed().as_millis() as u64,
+            "adapter": adapter_ms,
+        });
         session.record(
             "snapshot",
             request,
@@ -26,6 +33,7 @@ impl SessionTable {
             StepFields {
                 generation: Some(generation),
                 artifacts: artifacts.clone(),
+                detail: Some(json!({"timing_ms": timing_ms})),
                 ..StepFields::default()
             },
         );
@@ -57,6 +65,7 @@ impl SessionTable {
             root,
             diff,
             warnings: session.take_warnings(),
+            timing_ms: Some(timing_ms),
         })
     }
 
@@ -123,7 +132,14 @@ impl SessionTable {
         if let Some((privacy, _)) = &inherited {
             session.bundle.hold(privacy.reasons.iter().copied());
         }
+        let step_started = Instant::now();
         let (condition, _, mut step) = session.expect(&params.expect, within, "wait").await;
+        let timing_ms = json!({
+            "total": step_started.elapsed().as_millis() as u64,
+            "observation": condition.settle.observation_ms.unwrap_or(condition.settle.elapsed_ms),
+            "settle": condition.settle.elapsed_ms,
+        });
+        step.detail.get_or_insert_with(|| json!({}))["timing_ms"] = timing_ms.clone();
         if let Some(after) = params.after {
             step.request["after"] = json!(after);
             step.detail.get_or_insert_with(|| json!({}))["reobservation"] = json!({"after": after, "action_sent": false, "history_source": history_source, "status": if condition.is_met() { "late_condition_met" } else if condition.met == Some(false) { "condition_not_met" } else { "unverified" }});
@@ -151,6 +167,7 @@ impl SessionTable {
             session: params.session,
             condition,
             warnings: session.take_warnings(),
+            timing_ms: Some(timing_ms),
         })
     }
 }

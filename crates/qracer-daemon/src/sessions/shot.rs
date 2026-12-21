@@ -15,6 +15,8 @@ impl SessionTable {
         }
         let request = serde_json::to_value(&params).unwrap_or_default();
         let ts_start = now();
+        let step_started = Instant::now();
+        let mut adapter_ms = 0u64;
         let (rel, dest) = session.bundle.reserve_shot();
         let number = u64::from(session.bundle.shot_number());
         let generation = session.observation.generation();
@@ -24,6 +26,7 @@ impl SessionTable {
                 Some(text) => Some(session.observation.resolve(&text.parse()?)?),
                 None => None,
             };
+            let adapter_started = Instant::now();
             let shot = session
                 .adapter
                 .screenshot(ShotRequest {
@@ -34,6 +37,7 @@ impl SessionTable {
                     dest: dest.clone(),
                 })
                 .await?;
+            adapter_ms = adapter_started.elapsed().as_millis() as u64;
             if shot.path != dest {
                 std::fs::copy(&shot.path, &dest).map_err(|e| {
                     Error::adapter_failed(format!(
@@ -127,6 +131,10 @@ impl SessionTable {
                     .record_missing(format!("{rel} metadata"), error.to_string()),
             }
         }
+        let timing_ms = json!({
+            "total": step_started.elapsed().as_millis() as u64,
+            "adapter": adapter_ms,
+        });
         session.record(
             "shot",
             request,
@@ -136,6 +144,7 @@ impl SessionTable {
                 generation: Some(generation),
                 artifacts,
                 shot: meta.as_ref().map(|m| json!(m)),
+                detail: Some(json!({"timing_ms": timing_ms})),
                 ..StepFields::default()
             },
         );
@@ -149,6 +158,7 @@ impl SessionTable {
             meta: meta.expect("a returned shot has its metadata"),
             copied_to: None,
             warnings: session.take_warnings(),
+            timing_ms: Some(timing_ms),
         })
     }
 }

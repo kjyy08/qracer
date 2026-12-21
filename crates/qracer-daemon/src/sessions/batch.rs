@@ -1,6 +1,6 @@
 use super::act::{
-    Compare, Conclusion, Dispatch, Failed, delivery_record, fingerprint_error, input_route,
-    target_privacy, with_interval,
+    ActTiming, Compare, Conclusion, Dispatch, Failed, delivery_record, fingerprint_error,
+    input_route, target_privacy, with_interval,
 };
 use super::*;
 use qracer_core::adapter::ActOutcome;
@@ -30,6 +30,8 @@ impl SessionTable {
         let request = serde_json::to_value(&params).unwrap_or_default();
         let policy = FocusPolicy::from_allow_foreground(params.allow_foreground);
         let ts_start = now();
+        let step_started = Instant::now();
+        let mut timing = ActTiming::default();
         let generation = session.observation.generation();
         let before_tree = session.previous_tree();
         let by_fingerprint = params.expect.is_none() && !params.require_effect;
@@ -64,13 +66,17 @@ impl SessionTable {
             let (items, planned) = plan(&mut session, &params, policy).await?;
             fields.privacy = with_interval(resolved_privacy(&session, generation, &items), &interval);
             let fingerprint = if by_fingerprint {
-                session
+                let fp_started = Instant::now();
+                let fp = session
                     .fingerprint(generation, None)
                     .await
-                    .map_err(|error| fingerprint_error(error, false))?
+                    .map_err(|error| fingerprint_error(error, false))?;
+                timing.pre_fingerprint_ms = fp_started.elapsed().as_millis() as u64;
+                fp
             } else {
                 None
             };
+            timing.pre_dispatch_ms = step_started.elapsed().as_millis() as u64;
             let dispatch_requested_at = now();
             let dispatched = Instant::now();
             dispatch_invoked = true;
@@ -85,6 +91,7 @@ impl SessionTable {
                 generation,
                 dispatch_requested_at: &dispatch_requested_at,
             });
+            let adapter_started = Instant::now();
             let outcome = session
                 .adapter
                 .act_batch(ActBatchRequest {
@@ -96,8 +103,10 @@ impl SessionTable {
                     fallback: !params.no_fallback,
                 })
                 .await?;
+            timing.adapter_ms = adapter_started.elapsed().as_millis() as u64;
             delivery["status"] = json!("adapter_returned");
             delivery["adapter_returned_at"] = json!(now());
+            delivery["adapter_returned_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
             returned = Some(batch::dispatched_count(&outcome.steps));
             if let Some(state) = &outcome.state {
                 session.apply_state(state.clone());
@@ -124,6 +133,7 @@ impl SessionTable {
                 pending.fields = fields.clone();
             }
             if let Some(before) = &fingerprint {
+                let post_fp_started = Instant::now();
                 observed_effect = Some(
                     session
                         .compare_fingerprint(
@@ -140,6 +150,7 @@ impl SessionTable {
                         )
                         .await?,
                 );
+                timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
             }
             fields.detail = Some(detail);
             Ok((outcome, planned, within))
@@ -200,6 +211,8 @@ impl SessionTable {
                         dispatch_invoked,
                         privacy: action_privacy.as_ref(),
                         request: &action_request,
+                        step_started,
+                        timing,
                     },
                 ));
             }
@@ -217,6 +230,8 @@ impl SessionTable {
                 scene: None,
                 privacy: action_privacy.as_ref(),
                 request: &action_request,
+                step_started,
+                timing,
             })
             .await;
         let steps = concluded.detail["batch"]["steps"]

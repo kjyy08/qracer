@@ -212,6 +212,8 @@ impl SessionTable {
             request["checks"] = json!(checks);
         }
         let _ = session.collect_diagnostics();
+        let adapter_ms = started.elapsed().as_millis() as u64;
+        let preflight_started = Instant::now();
         let preflight = if let Ok(outcome) = &result {
             session.apply_state(outcome.state.clone());
             if let Some(capabilities) = outcome
@@ -227,13 +229,19 @@ impl SessionTable {
         } else {
             json!({"status": "unverified", "reason": "prepare_failed", "checked_at": now()})
         };
+        let preflight_ms = preflight_started.elapsed().as_millis() as u64;
+        let timing_ms = json!({
+            "total": started.elapsed().as_millis() as u64,
+            "adapter": adapter_ms,
+            "preflight": preflight_ms,
+        });
         session.record(
             "prepare",
             request,
             ts_start,
             &result,
             StepFields {
-                detail: Some(json!({"preflight": preflight})),
+                detail: Some(json!({"preflight": preflight, "timing_ms": timing_ms})),
                 target_profile: profile_record,
                 producer: self
                     .version
@@ -322,6 +330,7 @@ impl SessionTable {
             prepare_defaults: None,
             sandbox: None,
             warnings: session.take_warnings(),
+            timing_ms: Some(timing_ms),
         };
         self.open
             .lock()

@@ -106,7 +106,9 @@ impl SessionTable {
         }
         session.finish_interrupted_action();
         let ts_start = now();
+        let step_started = Instant::now();
         session.finish_recording().await;
+        let adapter_started = Instant::now();
         let result = session
             .adapter
             .cleanup(CleanupRequest {
@@ -114,11 +116,16 @@ impl SessionTable {
                 state: session.state.clone(),
             })
             .await;
+        let adapter_ms = adapter_started.elapsed().as_millis() as u64;
         let restored = result
             .as_ref()
             .ok()
             .filter(|o| !o.restored.is_empty())
             .map(|o| json!(o.restored));
+        let timing_ms = json!({
+            "total": step_started.elapsed().as_millis() as u64,
+            "adapter": adapter_ms,
+        });
         session.record(
             "cleanup",
             json!({"session": id}),
@@ -126,6 +133,7 @@ impl SessionTable {
             &result,
             StepFields {
                 restored,
+                detail: Some(json!({"timing_ms": timing_ms})),
                 ..StepFields::default()
             },
         );
@@ -139,6 +147,7 @@ impl SessionTable {
             session.evidence_dir(),
             finalized.as_ref().ok().cloned(),
         );
+        data.timing_ms = Some(timing_ms);
         data.recording = session.recording_summary.clone();
         match result {
             Ok(outcome) => {

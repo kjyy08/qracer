@@ -11,6 +11,7 @@ impl SessionTable {
         session.finish_interrupted_action();
         let request = serde_json::to_value(&params).unwrap_or_default();
         let ts_start = now();
+        let step_started = Instant::now();
         let result = session
             .adapter
             .resume(ResumeRequest {
@@ -27,6 +28,16 @@ impl SessionTable {
             session.person_used_app();
         }
         let generation = session.observation.generation();
+        let timing_ms = json!({"total": step_started.elapsed().as_millis() as u64});
+        let step_detail = match result.as_ref().ok().cloned().flatten() {
+            Some(mut value) => {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("timing_ms".into(), timing_ms.clone());
+                }
+                Some(value)
+            }
+            None => Some(json!({"timing_ms": timing_ms})),
+        };
         session.record(
             "resume",
             request,
@@ -34,7 +45,7 @@ impl SessionTable {
             &result,
             StepFields {
                 generation: Some(generation),
-                detail: result.as_ref().ok().cloned().flatten(),
+                detail: step_detail,
                 ..StepFields::default()
             },
         );
@@ -46,6 +57,7 @@ impl SessionTable {
             paused: detail.as_ref().is_some_and(|d| d["paused"] == true),
             detail: detail.unwrap_or(Value::Null),
             warnings: session.take_warnings(),
+            timing_ms: Some(timing_ms),
         })
     }
 }

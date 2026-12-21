@@ -11,6 +11,8 @@ impl SessionTable {
         let request = serde_json::to_value(&params).unwrap_or_default();
         let policy = FocusPolicy::from_allow_foreground(params.allow_foreground);
         let ts_start = now();
+        let step_started = Instant::now();
+        let mut timing = ActTiming::default();
         let generation = session.observation.generation();
         let before_tree = session.previous_tree();
         let by_fingerprint = params.expect.is_none() && !params.require_effect;
@@ -120,13 +122,17 @@ impl SessionTable {
                 ActTarget::Point { .. } => None,
             };
             let fingerprint = if by_fingerprint {
-                session
+                let fp_started = Instant::now();
+                let fp = session
                     .fingerprint(generation, element)
                     .await
-                    .map_err(|error| fingerprint_error(error, false))?
+                    .map_err(|error| fingerprint_error(error, false))?;
+                timing.pre_fingerprint_ms = fp_started.elapsed().as_millis() as u64;
+                fp
             } else {
                 None
             };
+            timing.pre_dispatch_ms = step_started.elapsed().as_millis() as u64;
             let dispatch_requested_at = now();
             let dispatched = Instant::now();
             dispatch_invoked = true;
@@ -141,6 +147,7 @@ impl SessionTable {
                 generation,
                 dispatch_requested_at: &dispatch_requested_at,
             });
+            let adapter_started = Instant::now();
             let mut outcome = session
                 .adapter
                 .act(ActRequest {
@@ -157,8 +164,10 @@ impl SessionTable {
                     fallback: !params.no_fallback,
                 })
                 .await?;
+            timing.adapter_ms = adapter_started.elapsed().as_millis() as u64;
             delivery["status"] = json!("adapter_returned");
             delivery["adapter_returned_at"] = json!(now());
+            delivery["adapter_returned_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
             if !outcome.detail.is_object() {
                 outcome.detail = json!({"adapter_detail": outcome.detail});
             }
@@ -186,6 +195,7 @@ impl SessionTable {
                 pending.fields = fields.clone();
             }
             if let Some(before) = &fingerprint {
+                let post_fp_started = Instant::now();
                 observed_effect = Some(
                     session
                         .compare_fingerprint(
@@ -202,6 +212,7 @@ impl SessionTable {
                         )
                         .await?,
                 );
+                timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
             }
             fields.detail = Some(outcome.detail.clone()).filter(|d| !d.is_null());
             Ok((outcome, within))
@@ -244,6 +255,8 @@ impl SessionTable {
                         dispatch_invoked,
                         privacy: action_privacy.as_ref(),
                         request: &action_request,
+                        step_started,
+                        timing,
                     },
                 ));
             }
@@ -261,6 +274,8 @@ impl SessionTable {
                 scene: params.scene.as_ref(),
                 privacy: action_privacy.as_ref(),
                 request: &action_request,
+                step_started,
+                timing,
             })
             .await;
         Ok(ActReply {
@@ -315,6 +330,33 @@ pub(super) struct Compare<'a> {
     pub dispatched: Instant,
 }
 
+/// Monotonic phase durations collected during one `act` or `act_batch`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ActTiming {
+    pub pre_dispatch_ms: u64,
+    pub pre_fingerprint_ms: u64,
+    pub adapter_ms: u64,
+    pub post_fingerprint_ms: u64,
+    pub expect_settle_ms: u64,
+}
+
+impl ActTiming {
+    pub(super) fn to_value(self, total_ms: u64, adapter_breakdown: Option<&Value>) -> Value {
+        let mut timing = json!({
+            "total": total_ms,
+            "pre_dispatch": self.pre_dispatch_ms,
+            "pre_fingerprint": self.pre_fingerprint_ms,
+            "adapter": self.adapter_ms,
+            "post_fingerprint": self.post_fingerprint_ms,
+            "expect_settle": self.expect_settle_ms,
+        });
+        if let Some(breakdown) = adapter_breakdown.filter(|v| v.is_object()) {
+            timing["adapter_breakdown"] = breakdown.clone();
+        }
+        timing
+    }
+}
+
 /// A failed action, for [`Session::fail_action`].
 pub(super) struct Failed<'a> {
     pub session: &'a SessionId,
@@ -323,6 +365,8 @@ pub(super) struct Failed<'a> {
     pub dispatch_invoked: bool,
     pub privacy: Option<&'a StepPrivacy>,
     pub request: &'a Value,
+    pub step_started: Instant,
+    pub timing: ActTiming,
 }
 
 /// What an action that returned is judged by, for
@@ -339,6 +383,8 @@ pub(super) struct Conclusion<'a> {
     pub scene: Option<&'a qracer_core::protocol::SceneMark>,
     pub privacy: Option<&'a StepPrivacy>,
     pub request: &'a Value,
+    pub step_started: Instant,
+    pub timing: ActTiming,
 }
 
 pub(super) struct Concluded {
@@ -382,6 +428,8 @@ impl Session {
         dispatch.delivery["dispatch_invoked"] = json!(true);
         dispatch.delivery["status"] = json!("unconfirmed");
         dispatch.delivery["dispatch_requested_at"] = json!(dispatch.dispatch_requested_at);
+        dispatch.delivery["dispatch_requested_mono_ms"] =
+            json!(qracer_core::adapter::monotonic_ms());
         dispatch.fields.detail = Some(json!({"delivery": dispatch.delivery}));
         let seq = self.bundle.next_seq();
         self.pending_action = Some(PendingAction {
@@ -452,13 +500,19 @@ impl Session {
     ) -> Error {
         let mut delivery = failed.delivery;
         delivery["completed_at"] = json!(now());
+        delivery["completed_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
         let mut detail = act_step.detail.take().unwrap_or_else(|| json!({}));
         detail["delivery"] = delivery.clone();
+        let timing = failed
+            .timing
+            .to_value(failed.step_started.elapsed().as_millis() as u64, None);
+        detail["timing_ms"] = timing.clone();
         act_step.detail = Some(detail);
         if !error.details.is_object() {
             error.details = json!({"adapter_details": error.details});
         }
         error.details["delivery"] = delivery.clone();
+        error.details["timing_ms"] = timing;
         error.details["seq"] = json!(act_step.seq);
         error.details["session"] = json!(failed.session);
         error.details["request_id"] = json!(failed.request_id);
@@ -510,12 +564,18 @@ impl Session {
             scene,
             privacy,
             request,
+            step_started,
+            mut timing,
         } = c;
+        let mut condition_observed_mono_ms = None;
         let (verification, expect, follow_up) = match expect {
             Some(expectation) => {
+                let expect_started = Instant::now();
                 let (value, after, step) = self
                     .expect(expectation, within.unwrap_or_default(), "expect")
                     .await;
+                timing.expect_settle_ms = expect_started.elapsed().as_millis() as u64;
+                condition_observed_mono_ms = Some(qracer_core::adapter::monotonic_ms());
                 let met = value.met;
                 let changed = changed(before_tree, after.as_ref());
                 let (effect, basis) = effect_of_tree(changed);
@@ -533,8 +593,10 @@ impl Session {
                     .as_ref()
                     .is_none_or(|v| v.verdict != Verdict::Verified) =>
             {
+                let expect_started = Instant::now();
                 let window = within.unwrap_or(Duration::from_millis(EFFECT_WINDOW_MS));
                 let (after, step) = self.effect(before_tree, window).await;
+                timing.expect_settle_ms = expect_started.elapsed().as_millis() as u64;
                 let changed = changed(before_tree, after.as_ref());
                 let (effect, basis) = effect_of_tree(changed);
                 let verification = Verification::combine(adapter_verdict, changed, None)
@@ -559,6 +621,8 @@ impl Session {
         act_step.ts_end = now();
         let mut action_detail = act_step.detail.take().unwrap_or_else(|| json!({}));
         action_detail["delivery"]["completed_at"] = json!(act_step.ts_end);
+        action_detail["delivery"]["completed_mono_ms"] =
+            json!(qracer_core::adapter::monotonic_ms());
         action_detail["delivery"]["condition_status"] =
             json!(match expect.as_ref().and_then(|condition| condition.met) {
                 Some(true) => "met",
@@ -567,7 +631,15 @@ impl Session {
             });
         if let Some(condition) = &expect {
             action_detail["delivery"]["condition_observed_at"] = json!(condition.observed_at);
+            if let Some(mono) = condition_observed_mono_ms {
+                action_detail["delivery"]["condition_observed_mono_ms"] = json!(mono);
+            }
         }
+        let breakdown = action_detail.get("adapter_timing_ms").cloned();
+        action_detail["timing_ms"] = timing.to_value(
+            step_started.elapsed().as_millis() as u64,
+            breakdown.as_ref(),
+        );
         act_step.detail = Some(action_detail);
         let seq = act_step.seq;
         let mut detail = act_step.detail.clone().unwrap_or_default();
@@ -873,5 +945,253 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn all_session_steps_record_identical_monotonic_timing_in_reply_and_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared("fake", Arc::new(FakeAdapter));
+        let table = SessionTable::new(registry, temp.path().to_owned());
+
+        let prepared = table
+            .prepare(PrepareParams {
+                checks: None,
+                feature_map: None,
+                adapter: AdapterSpec {
+                    name: "fake".into(),
+                    kind: "fake".into(),
+                    config: json!({}),
+                },
+                target: json!("demo"),
+                feature_id: None,
+                scene_id: None,
+                evidence_dir: None,
+                wait_for_app_ms: None,
+                defaults: None,
+                link_session: None,
+                sandbox: None,
+                sandbox_up: None,
+            })
+            .await
+            .unwrap();
+        let session = prepared.session.clone();
+        assert!(
+            prepared
+                .timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some(),
+            "prepare reply must carry timing_ms.total"
+        );
+
+        let snap = table
+            .snapshot(SnapshotParams {
+                session: session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            snap.timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some(),
+            "snapshot reply must carry timing_ms.total"
+        );
+
+        let acted = table
+            .act(ActParams {
+                element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                op: ActionOp::Press,
+                expect: Some(Expectation::from_pairs(&["role=textbox"]).unwrap()),
+                ..act_params(session.clone())
+            })
+            .await
+            .unwrap();
+        let delivery = &acted.detail["delivery"];
+        let req_m = delivery["requested_mono_ms"].as_u64().unwrap();
+        let disp_m = delivery["dispatch_requested_mono_ms"].as_u64().unwrap();
+        let ret_m = delivery["adapter_returned_mono_ms"].as_u64().unwrap();
+        let cond_m = delivery["condition_observed_mono_ms"].as_u64().unwrap();
+        let comp_m = delivery["completed_mono_ms"].as_u64().unwrap();
+        assert!(req_m <= disp_m && disp_m <= ret_m && ret_m <= cond_m && cond_m <= comp_m);
+        assert!(acted.detail["timing_ms"]["total"].as_u64().is_some());
+        assert!(acted.detail["timing_ms"]["adapter"].as_u64().is_some());
+        assert!(
+            acted.detail["timing_ms"]["expect_settle"]
+                .as_u64()
+                .is_some()
+        );
+
+        let waited = table
+            .wait(WaitParams {
+                session: session.clone(),
+                expect: Expectation::from_pairs(&["role=textbox"]).unwrap(),
+                within_ms: 100,
+                after: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            waited
+                .timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some()
+        );
+
+        let shot = table
+            .shot(ShotParams {
+                session: session.clone(),
+                element_ref: None,
+                allow_system_capture: false,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            shot.timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some()
+        );
+
+        let resumed = table
+            .resume(ResumeParams {
+                session: session.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            resumed
+                .timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some()
+        );
+
+        // Protected interval: timing_ms and delivery.*_mono_ms survive without leaking text.
+        table
+            .protect(
+                serde_json::from_value(json!({"session": session, "action": "start"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        let protected_snap = table
+            .snapshot(SnapshotParams {
+                session: session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        let protected_act = table
+            .act(ActParams {
+                element_ref: Some(format!("@{}:e{TEXTBOX_TITLE}", protected_snap.generation)),
+                op: ActionOp::SetValue,
+                value: Some("PROTECTED-SECRET-XYZ".into()),
+                ..act_params(session.clone())
+            })
+            .await
+            .unwrap();
+        assert!(
+            protected_act.detail["timing_ms"]["total"]
+                .as_u64()
+                .is_some()
+        );
+
+        let cleaned = table
+            .cleanup(CleanupParams {
+                session: Some(session),
+                all: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            cleaned.sessions[0]
+                .timing_ms
+                .as_ref()
+                .and_then(|t| t["total"].as_u64())
+                .is_some()
+        );
+
+        // Verify 100% reply <-> steps.jsonl parity for timing_ms across all step types.
+        let steps = qracer_core::evidence::read_steps(Path::new(&prepared.evidence_dir)).unwrap();
+        let find_op = |op: &str| steps.iter().find(|s| s.op == op).unwrap();
+        assert_eq!(
+            prepared.timing_ms.as_ref(),
+            find_op("prepare")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            snap.timing_ms.as_ref(),
+            find_op("snapshot")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            Some(&acted.detail["timing_ms"]),
+            find_op("act")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            waited.timing_ms.as_ref(),
+            find_op("wait")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            shot.timing_ms.as_ref(),
+            find_op("shot")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            resumed.timing_ms.as_ref(),
+            find_op("resume")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            cleaned.sessions[0].timing_ms.as_ref(),
+            find_op("cleanup")
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("timing_ms"))
+        );
+        // Protected act step kept numeric timing and mono timestamps while hiding secret text.
+        let protected_step = steps.iter().rev().find(|s| s.op == "act").unwrap();
+        let protected_detail = protected_step.detail.as_ref().unwrap();
+        assert!(protected_detail["timing_ms"]["total"].as_u64().is_some());
+        assert!(
+            protected_detail["delivery"]["dispatch_requested_mono_ms"]
+                .as_u64()
+                .is_some()
+        );
+        assert!(
+            protected_detail["delivery"]["completed_mono_ms"]
+                .as_u64()
+                .is_some()
+        );
+        let raw_steps =
+            std::fs::read_to_string(Path::new(&prepared.evidence_dir).join("steps.jsonl")).unwrap();
+        assert!(!raw_steps.contains("PROTECTED-SECRET-XYZ"));
     }
 }
