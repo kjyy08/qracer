@@ -1,6 +1,7 @@
 mod batch;
 pub mod daemon;
 mod daemon_port;
+pub mod evidence;
 pub mod map;
 pub mod profile;
 mod profile_cache;

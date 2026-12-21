@@ -18,6 +18,7 @@
 
 pub mod manifest;
 pub mod record;
+pub mod stats;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};

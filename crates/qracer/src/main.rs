@@ -53,6 +53,8 @@ enum Command {
     Cleanup(commands::session::CleanupArgs),
     /// Print the skills embedded in this binary.
     Skills(commands::skills::SkillsArgs),
+    /// Inspect and aggregate evidence bundles.
+    Evidence(commands::evidence::EvidenceArgs),
     /// Show or stop the background daemon.
     Daemon(commands::daemon::DaemonArgs),
 }
@@ -65,6 +67,7 @@ fn main() -> ExitCode {
         Command::Profile(args) => commands::profile::run(args, &out),
         Command::Daemon(args) => commands::daemon::run(args, &out),
         Command::Skills(args) => commands::skills::run(args, &out),
+        Command::Evidence(args) => commands::evidence::run(args, &out),
         command => {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -92,7 +95,8 @@ fn main() -> ExitCode {
                     Command::Map(_)
                     | Command::Profile(_)
                     | Command::Daemon(_)
-                    | Command::Skills(_) => {
+                    | Command::Skills(_)
+                    | Command::Evidence(_) => {
                         unreachable!("handled above")
                     }
                 }
