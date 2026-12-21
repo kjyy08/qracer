@@ -1,0 +1,1 @@
+It does not extract and run commands from the prose of the `features/<feature-id>.md` body, and keeps execution steps only in `scenes/<scene-id>.toml` (`op = "snapshot" | "act" | "expect" | "shot"`, `find = { role, name, value }`).

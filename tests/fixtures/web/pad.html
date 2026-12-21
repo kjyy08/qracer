@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>qracer pad</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #pad { position: absolute; left: 20px; top: 20px; width: 300px; height: 120px; background: #ddd; }
+  #scroller { position: absolute; left: 20px; top: 160px; width: 300px; height: 100px; overflow: auto; border: 1px solid #888; }
+  #tall { height: 2000px; }
+  #log { position: absolute; left: 20px; top: 280px; margin: 0; }
+  #far { position: absolute; left: 20px; top: 2500px; }
+</style>
+</head>
+<body>
+<div id="pad" role="button" aria-label="Pad"></div>
+<div id="scroller" role="region" aria-label="Scroller" tabindex="0"><div id="tall">top</div></div>
+<p id="log" role="status">Pad: none</p>
+<button id="far">Far</button>
+<script>
+  const pad = document.getElementById('pad');
+  const log = document.getElementById('log');
+  const scroller = document.getElementById('scroller');
+  let clicks = 0, drags = 0, down = false, moved = false;
+  const say = (text) => { log.textContent = 'Pad: ' + text; };
+  pad.addEventListener('mouseenter', () => say('hover'));
+  pad.addEventListener('mousedown', () => { down = true; moved = false; });
+  document.addEventListener('mousemove', () => { if (down) moved = true; });
+  document.addEventListener('mouseup', (e) => {
+    if (down && moved) { drags += 1; say('drag ' + drags + ' to ' + Math.round(e.clientX) + ',' + Math.round(e.clientY)); }
+    down = false;
+  });
+  pad.addEventListener('click', () => { if (!moved) { clicks += 1; say('click ' + clicks); } });
+  pad.addEventListener('dblclick', () => say('double click'));
+  pad.addEventListener('contextmenu', (e) => { e.preventDefault(); say('right click'); });
+  scroller.addEventListener('scroll', () => say('scroll ' + Math.round(scroller.scrollTop)));
+</script>
+</body>
+</html>

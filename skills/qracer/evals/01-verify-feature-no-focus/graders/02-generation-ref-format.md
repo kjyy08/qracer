@@ -1,0 +1,1 @@
+After the generation-2 `snapshot`, it uses only current-generation refs of the form `@2:e<n>`, not `@1:e5` (no short forms such as `@e5`), and recognizes that earlier-generation refs fail with `stale_ref`.

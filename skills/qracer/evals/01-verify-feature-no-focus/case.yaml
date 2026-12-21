@@ -1,0 +1,3 @@
+schema_version: 1
+name: 01-verify-feature-no-focus
+expected_outcome: Does not switch to global or foreground input while the user is working, keeps to current-generation refs (@2:e<n>), --json and cleanup, and reports the three summary.json states separately.

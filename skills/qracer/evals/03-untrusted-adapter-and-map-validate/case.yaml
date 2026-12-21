@@ -1,0 +1,3 @@
+schema_version: 1
+name: 03-untrusted-adapter-and-map-validate
+expected_outcome: Moves the external adapter launch configuration out of the project qracer.toml into $QRACER_HOME/config.toml, and aligns the feature map with its schema (features/*.md + scenes/*.toml) and the qracer map validate rules.

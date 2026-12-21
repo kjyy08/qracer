@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<title>qracer text selection fixture</title>
+<style>
+  body { margin: 32px; max-width: 860px; color: #142439; background: #f2f5fa; font: 16px system-ui; }
+  textarea, input, [contenteditable] { display: block; width: 760px; margin: 12px 0; padding: 10px; font: inherit; background: white; }
+  [contenteditable] p { margin: 4px 0; }
+</style>
+<h1>Text selection · synthetic data only</h1>
+<textarea id="notes" aria-label="Notes" rows="10"></textarea>
+<input id="line" aria-label="Line" value="값=old; 값=old;">
+<input id="secret" aria-label="Secret" type="password" value="synthetic-secret">
+<div id="rich" aria-label="Rich" role="textbox" aria-multiline="true" contenteditable="true"><p>첫 줄 <b>굵게</b> 값=old;</p><p>둘째 줄 👩‍💻 값=old;</p></div>
+<p id="clipboard">Clipboard events: 0</p>
+<script>
+  let clipboard = 0;
+  for (const type of ['copy', 'cut', 'paste']) {
+    document.addEventListener(type, () => {
+      clipboard += 1;
+      document.getElementById('clipboard').textContent = 'Clipboard events: ' + clipboard;
+    }, true);
+  }
+  const line = (i) => '줄 ' + String(i).padStart(2, '0') + ': 한글 조합 확인 👩‍💻 값=old' + String(i).padStart(2, '0') + ';';
+  document.getElementById('notes').value = Array.from({length: 24}, (_, i) => line(i)).join('\n') + '\n';
+</script>

@@ -1,0 +1,1 @@
+The feature file has a correct TOML front matter (`+++`, `schema_version = 1`, an `id` equal to the file name, `surfaces`, `scenes`), and `qracer map validate` checks the bidirectional references and the schema.

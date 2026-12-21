@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/kjyy08/qracer"
+
+[workspace.dependencies]
+qracer-core = { path = "crates/qracer-core" }
+qracer-daemon = { path = "crates/qracer-daemon" }
+qracer-adapter-external = { path = "crates/qracer-adapter-external" }
+qracer-adapter-web = { path = "crates/qracer-adapter-web" }
+qracer-adapter-macos = { path = "crates/qracer-adapter-macos" }
+qracer-adapter-windows = { path = "crates/qracer-adapter-windows" }
+qracer-adapter-vm = { path = "crates/qracer-adapter-vm" }
+qracer-process = { path = "crates/qracer-process" }
+chromiumoxide = { version = "0.9.1", default-features = false }
+futures-util = "0.3.34"
+base64 = "0.23.1"
+async-trait = "0.1.92"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2.3"
+sha2 = "0.11.3"
+jiff = "1.1.0"
+dirs = "7.0.0"
+libc = "0.2"
+regex = "1.13.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+windows-sys = "0.101.0"
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"
+clap = { version = "4.6.10", features = ["derive"] }
+ulid = "3.0.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"

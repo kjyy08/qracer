@@ -1,0 +1,18 @@
+schema_version = 2
+id = "notes.send"
+feature = "notes"
+adapter = "fake"
+target = { app = "notes-app" }
+requires = ["compose-open"]
+
+[[steps]]
+op = "act"
+element = "notes.send"
+action = "press"
+expect = { find = { role = "text", name = "보낸 메시지 1" }, within_ms = 100 }
+settle_ms = 800
+fallback = { element = "notes.quick-send", action = "press" }
+
+[[steps]]
+op = "expect"
+find = { role = "text", name = "보낸 메시지 1" }

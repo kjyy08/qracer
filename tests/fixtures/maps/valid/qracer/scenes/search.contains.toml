@@ -1,0 +1,15 @@
+schema_version = 1
+id = "search.contains"
+feature = "search"
+adapter = "web"
+
+[[steps]]
+op = "act"
+find = { role = "searchbox" }
+action = "type-text"
+value = "장보기"
+
+[[steps]]
+op = "expect"
+find = { role = "listitem", name_contains = "장보기" }
+state = "selected"

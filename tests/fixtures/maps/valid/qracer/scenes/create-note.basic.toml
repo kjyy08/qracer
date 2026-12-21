@@ -1,0 +1,18 @@
+schema_version = 1
+id = "create-note.basic"
+feature = "create-note"
+adapter = "web"
+target = { url = "http://localhost:3000" }
+
+[[steps]]
+op = "snapshot"
+
+[[steps]]
+op = "act"
+find = { role = "button", name = "새 메모" }
+action = "press"
+
+[[steps]]
+op = "expect"
+find = { role = "textbox", name = "제목" }
+state = "exists"

@@ -1,0 +1,925 @@
+//! The capability table, the minimum macOS version and the errors for
+//! missing privacy permissions.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use qracer_core::adapter::{
+    ActionCapability, ActionOp, Capabilities, InputClass, InputMode, PermissionDetail, Support,
+};
+use qracer_core::{Error, ErrorCode, Result};
+use serde_json::{Value, json};
+
+/// Oldest supported macOS (ScreenCaptureKit's SCScreenshotManager).
+pub const MIN_MACOS: (u64, u64) = (14, 0);
+
+/// `unsupported` below [`MIN_MACOS`].
+pub fn check_os_version(major: u64, minor: u64) -> Result<()> {
+    if (major, minor) < MIN_MACOS {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "the macos adapter needs macOS {}.{} or later; this is macOS {major}.{minor}",
+                MIN_MACOS.0, MIN_MACOS.1
+            ),
+        )
+        .with_details(json!({
+            "reason": "macos_too_old",
+            "required": format!("{}.{}", MIN_MACOS.0, MIN_MACOS.1),
+            "found": format!("{major}.{minor}"),
+        })));
+    }
+    Ok(())
+}
+
+/// How each action is carried out.
+///
+/// - AX actions and settable attributes are `semantic`.
+/// - Keyboard and pointer input is posted to the target process only
+///   (`CGEventPostToPid`, events addressed to the target window):
+///   `targeted-input`. The owner's frontmost app, keyboard focus and
+///   pointer stay where they are; each action checks that afterwards.
+/// - With `--input human` the element actions other than `show-menu` are
+///   sent as that pointer and key input too (`human`).
+/// - `hover` sends pointer moves, but apps track the real pointer for
+///   entered and exited areas and tooltips, so it is `partial`.
+pub fn action_capabilities() -> BTreeMap<ActionOp, ActionCapability> {
+    let supported = |input_class, needs_foreground, point| ActionCapability {
+        support: Support::Supported,
+        input_class,
+        needs_foreground,
+        point,
+        human: None,
+    };
+    let mut actions = BTreeMap::new();
+    for op in [
+        ActionOp::Press,
+        ActionOp::SetValue,
+        ActionOp::Focus,
+        ActionOp::Toggle,
+        ActionOp::Select,
+        ActionOp::ScrollIntoView,
+        ActionOp::Increment,
+        ActionOp::Decrement,
+        ActionOp::Confirm,
+        ActionOp::Cancel,
+    ] {
+        actions.insert(
+            op,
+            ActionCapability {
+                human: Some(InputClass::TargetedInput),
+                ..supported(InputClass::Semantic, false, false)
+            },
+        );
+    }
+    actions.insert(
+        ActionOp::ShowMenu,
+        supported(InputClass::Semantic, false, false),
+    );
+    actions.insert(
+        ActionOp::Raise,
+        ActionCapability {
+            support: Support::Unsupported,
+            input_class: InputClass::Semantic,
+            needs_foreground: false,
+            point: false,
+            human: None,
+        },
+    );
+    for op in [ActionOp::TypeText, ActionOp::Key, ActionOp::ReplaceText] {
+        actions.insert(op, supported(InputClass::TargetedInput, false, false));
+    }
+    actions.insert(
+        ActionOp::SelectText,
+        supported(InputClass::Semantic, false, false),
+    );
+    for op in [
+        ActionOp::Click,
+        ActionOp::DoubleClick,
+        ActionOp::RightClick,
+        ActionOp::Drag,
+        ActionOp::Scroll,
+    ] {
+        actions.insert(op, supported(InputClass::TargetedInput, false, true));
+    }
+    actions.insert(
+        ActionOp::Hover,
+        ActionCapability {
+            support: Support::Partial,
+            ..supported(InputClass::TargetedInput, false, true)
+        },
+    );
+    actions
+}
+
+pub fn partial_details() -> BTreeMap<String, PermissionDetail> {
+    BTreeMap::from([(
+        ActionOp::Hover.as_str().to_owned(),
+        PermissionDetail {
+            message: "hover sends pointer moves to the app, but tracking areas, cursor changes \
+                      and tooltips follow the real pointer, which qracer never moves"
+                .to_owned(),
+            details: json!({"reason": "tracking_areas_need_real_pointer"}),
+        },
+    )])
+}
+
+pub fn unsupported_details() -> BTreeMap<String, PermissionDetail> {
+    BTreeMap::from([(
+        ActionOp::Raise.as_str().to_owned(),
+        PermissionDetail {
+            message: "raising a macOS window is unsupported".to_owned(),
+            details: json!({"reason": "background"}),
+        },
+    )])
+}
+
+pub const POINTER_TOLERANCE_PX: f64 = 1.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWindowOrder {
+    pub window: u32,
+    pub frontmost_windows_above: Vec<u32>,
+    pub frontmost_windows_below: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowOrder {
+    pub target_window: u32,
+    pub frontmost_window: u32,
+    pub target_above_frontmost: bool,
+    pub windows_above_target: u32,
+    pub frontmost_windows_above_target: Vec<u32>,
+    pub frontmost_windows_below_target: Vec<u32>,
+    /// Every layer-0 window of the target app with the frontmost-app windows
+    /// above and below it, so unspecified-window and multi-window sessions
+    /// catch any target window that rises over a frontmost window without false
+    /// alarms when sibling windows close or reorder.
+    pub target_windows: Vec<TargetWindowOrder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reading {
+    pub frontmost: Option<i32>,
+    pub key_focus: Option<i32>,
+    pub pointer: Option<(f64, f64)>,
+    pub global_events: Option<u64>,
+    pub other_pointer_events: Option<u64>,
+    pub window_order: Option<WindowOrder>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disturbance {
+    pub global_events: Option<u64>,
+    pub pointer_moved: Option<f64>,
+    pub other_pointer_events: Option<u64>,
+    pub front_switched: bool,
+    pub focus_taken: bool,
+    pub window_raised: bool,
+    pub evidence: Value,
+}
+
+pub fn disturbance(
+    target: i32,
+    before: &Reading,
+    after: &Reading,
+    watch: Option<&str>,
+) -> Disturbance {
+    let global_events = match (before.global_events, after.global_events) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+    let pointer_moved = match (before.pointer, after.pointer) {
+        (Some((bx, by)), Some((ax, ay))) => Some((ax - bx).hypot(ay - by)),
+        _ => None,
+    };
+    let other_pointer_events = match (before.other_pointer_events, after.other_pointer_events) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+    let moved_to_target =
+        |b: Option<i32>, a: Option<i32>| a == Some(target) && b.is_some() && b != Some(target);
+    let front_switched = moved_to_target(before.frontmost, after.frontmost);
+    let focus_taken = front_switched || moved_to_target(before.key_focus, after.key_focus);
+    let mut overtaken_frontmost_windows: Vec<u32> = Vec::new();
+    let mut raised_target_windows: Vec<u32> = Vec::new();
+    if before.frontmost.is_some()
+        && before.frontmost != Some(target)
+        && after.frontmost == before.frontmost
+        && let (Some(b), Some(a)) = (&before.window_order, &after.window_order)
+    {
+        if !b.target_windows.is_empty() && !a.target_windows.is_empty() {
+            for bw in &b.target_windows {
+                let Some(aw) = a.target_windows.iter().find(|aw| aw.window == bw.window) else {
+                    continue;
+                };
+                let mut raised = false;
+                for &front in &bw.frontmost_windows_above {
+                    if aw.frontmost_windows_below.contains(&front) {
+                        raised = true;
+                        if !overtaken_frontmost_windows.contains(&front) {
+                            overtaken_frontmost_windows.push(front);
+                        }
+                    }
+                }
+                if raised && !raised_target_windows.contains(&bw.window) {
+                    raised_target_windows.push(bw.window);
+                }
+            }
+        } else if b.target_window == a.target_window {
+            for &front in &b.frontmost_windows_above_target {
+                if a.frontmost_windows_below_target.contains(&front)
+                    && !overtaken_frontmost_windows.contains(&front)
+                {
+                    overtaken_frontmost_windows.push(front);
+                }
+            }
+            if !overtaken_frontmost_windows.is_empty() {
+                raised_target_windows.push(b.target_window);
+            }
+        }
+    }
+    let window_raised = !overtaken_frontmost_windows.is_empty();
+    let order_json = |order: Option<&WindowOrder>| {
+        order.map(|w| {
+            let targets: Vec<Value> = w
+                .target_windows
+                .iter()
+                .map(|tw| {
+                    json!({
+                        "window": tw.window,
+                        "frontmost_windows_above": tw.frontmost_windows_above,
+                        "frontmost_windows_below": tw.frontmost_windows_below,
+                    })
+                })
+                .collect();
+            json!({
+                "target_window": w.target_window,
+                "frontmost_window": w.frontmost_window,
+                "target_above_frontmost": w.target_above_frontmost,
+                "windows_above_target": w.windows_above_target,
+                "frontmost_windows_above_target": w.frontmost_windows_above_target,
+                "frontmost_windows_below_target": w.frontmost_windows_below_target,
+                "target_windows": targets,
+            })
+        })
+    };
+    Disturbance {
+        global_events,
+        pointer_moved,
+        other_pointer_events,
+        front_switched,
+        focus_taken,
+        window_raised,
+        evidence: json!({
+            "frontmost": {"before": before.frontmost, "after": after.frontmost},
+            "key_focus": {"before": before.key_focus, "after": after.key_focus},
+            "pointer": {"before": before.pointer, "after": after.pointer},
+            "pointer_moved_px": pointer_moved,
+            "owner_pointer_events": other_pointer_events,
+            "global_input_events": global_events,
+            "input_watch": watch,
+            "window_order": {
+                "before": order_json(before.window_order.as_ref()),
+                "after": order_json(after.window_order.as_ref()),
+                "overtaken_frontmost_windows": overtaken_frontmost_windows,
+                "raised_target_windows": raised_target_windows,
+            },
+            "window_raised": window_raised,
+        }),
+    }
+}
+
+pub fn watch_covers(watch: Option<&str>, op: ActionOp) -> bool {
+    match watch {
+        Some("mouse_and_keyboard") => true,
+        Some("mouse") => !matches!(
+            op,
+            ActionOp::TypeText | ActionOp::Key | ActionOp::ReplaceText
+        ),
+        _ => false,
+    }
+}
+
+impl Disturbance {
+    pub fn for_op(self, op: ActionOp) -> Disturbance {
+        self.for_ops(&[op])
+    }
+
+    /// Like [`Disturbance::for_op`] for the actions of a batch: global
+    /// events count only when the watch covers every one of them.
+    pub fn for_ops(mut self, ops: &[ActionOp]) -> Disturbance {
+        let watch = self.evidence["input_watch"].as_str();
+        let covered = ops.iter().all(|op| watch_covers(watch, *op));
+        if !covered {
+            self.global_events = None;
+            self.evidence["global_input_events"] = Value::Null;
+        }
+        self.evidence["input_watch_covers_op"] = json!(covered);
+        self
+    }
+
+    pub fn check(&self, op: ActionOp) -> Result<()> {
+        if self.focus_taken {
+            return Err(Error::adapter_failed(format!(
+                "{}: the target app took the owner's foreground or keyboard focus",
+                op.as_str()
+            ))
+            .with_details(json!({"reason": "focus_disturbed", "guard": self.evidence})));
+        }
+        if self.window_raised {
+            return Err(Error::adapter_failed(format!(
+                "{}: the target window rose above the owner's frontmost window",
+                op.as_str()
+            ))
+            .with_details(json!({"reason": "window_raised", "guard": self.evidence})));
+        }
+        if self.global_events.is_some_and(|n| n > 0) {
+            return Err(Error::adapter_failed(format!(
+                "{}: input events reached the global event stream",
+                op.as_str()
+            ))
+            .with_details(json!({"reason": "global_input_leaked", "guard": self.evidence})));
+        }
+        if self.pointer_moved.is_some_and(|d| d > POINTER_TOLERANCE_PX)
+            && self.other_pointer_events == Some(0)
+        {
+            return Err(Error::adapter_failed(format!(
+                "{}: the pointer moved while the owner sent no pointer input",
+                op.as_str()
+            ))
+            .with_details(json!({"reason": "pointer_disturbed", "guard": self.evidence})));
+        }
+        Ok(())
+    }
+}
+
+/// The table for the permissions this process has now. Every
+/// `permission_denied` entry carries the same message and details as the
+/// adapter's own refusal ([`Permission::denied`]), so the core's refusal
+/// names the permission, the executable and where to grant it.
+pub fn capabilities(
+    accessibility: bool,
+    screen_recording: bool,
+    executable: &Path,
+    input: InputMode,
+) -> Capabilities {
+    let mut actions = action_capabilities();
+    let mut permission_details = BTreeMap::new();
+    let mut deny = |key: &str, permission: Permission| {
+        let error = permission.denied(executable);
+        permission_details.insert(
+            key.to_owned(),
+            PermissionDetail {
+                message: error.message,
+                details: error.details,
+            },
+        );
+    };
+    // Permission details remain available for an explicit system capture,
+    // while app-owned screenshots do not require Screen Recording access.
+    if !screen_recording {
+        deny("screenshot", Permission::ScreenRecording);
+    }
+    if !accessibility {
+        deny("snapshot", Permission::Accessibility);
+        for (op, capability) in actions.iter_mut() {
+            if !matches!(capability.support, Support::Supported | Support::Partial) {
+                continue;
+            }
+            capability.support = Support::PermissionDenied;
+            deny(op.as_str(), Permission::Accessibility);
+        }
+    }
+    Capabilities {
+        snapshot: if accessibility {
+            Support::Supported
+        } else {
+            Support::PermissionDenied
+        },
+        screenshot: Support::Supported,
+        actions,
+        permission_details,
+        unsupported_details: unsupported_details(),
+        partial_details: partial_details(),
+        default_input: input,
+        batch: Support::Supported,
+    }
+}
+
+/// A privacy permission the adapter needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    Accessibility,
+    ScreenRecording,
+}
+
+impl Permission {
+    pub fn key(self) -> &'static str {
+        match self {
+            Permission::Accessibility => "accessibility",
+            Permission::ScreenRecording => "screen_recording",
+        }
+    }
+
+    fn pane(self) -> &'static str {
+        match self {
+            Permission::Accessibility => "Privacy & Security > Accessibility",
+            Permission::ScreenRecording => "Privacy & Security > Screen & System Audio Recording",
+        }
+    }
+
+    fn needed_for(self) -> &'static str {
+        match self {
+            Permission::Accessibility => "reading and operating app UIs",
+            Permission::ScreenRecording => "screenshots",
+        }
+    }
+
+    /// `permission_denied` naming the permission and the executable. qracer
+    /// never opens the permission prompt or System Settings itself.
+    pub fn denied(self, executable: &Path) -> Error {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "the {} permission is missing ({}). macOS grants it per app: turn it on in \
+                 System Settings > {} for the app that runs qracer (the terminal or the app \
+                 that started it), then restart the qracer daemon (`qracer daemon stop`). \
+                 Executable: {}",
+                self.key().replace('_', " "),
+                self.needed_for(),
+                self.pane(),
+                executable.display()
+            ),
+        )
+        .with_details(json!({
+            "reason": "permission_missing",
+            "permission": self.key(),
+            "executable": executable,
+            "settings": self.pane(),
+        }))
+    }
+}
+
+/// AXError codes (HIServices/AXError.h).
+pub mod ax_code {
+    pub const FAILURE: i32 = -25200;
+    pub const ILLEGAL_ARGUMENT: i32 = -25201;
+    pub const INVALID_UI_ELEMENT: i32 = -25202;
+    pub const CANNOT_COMPLETE: i32 = -25204;
+    pub const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+    pub const ACTION_UNSUPPORTED: i32 = -25206;
+    pub const NOT_IMPLEMENTED: i32 = -25208;
+    pub const API_DISABLED: i32 = -25211;
+    pub const NO_VALUE: i32 = -25212;
+    pub const PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25213;
+}
+
+/// The qracer error for a failed AX call `what` (e.g. `AXPress on e4`).
+/// `CANNOT_COMPLETE` also happens when the app quit; callers check the
+/// process first and report `stale_ref` in that case.
+pub fn ax_failure(code: i32, what: &str, executable: &Path) -> Error {
+    use ax_code::*;
+    let details = |reason: &str| json!({"reason": reason, "ax_error": code});
+    match code {
+        INVALID_UI_ELEMENT => Error::new(
+            ErrorCode::StaleRef,
+            format!("{what}: the element no longer exists; take a new snapshot"),
+        )
+        .with_details(details("element_gone")),
+        CANNOT_COMPLETE => Error::new(
+            ErrorCode::Timeout,
+            format!("{what}: the app did not answer within the AX messaging timeout"),
+        )
+        .with_details(details("app_not_responding")),
+        API_DISABLED => Permission::Accessibility.denied(executable),
+        ATTRIBUTE_UNSUPPORTED
+        | ACTION_UNSUPPORTED
+        | NOT_IMPLEMENTED
+        | NO_VALUE
+        | PARAMETERIZED_ATTRIBUTE_UNSUPPORTED => {
+            Error::adapter_failed(format!("{what}: the element does not support this"))
+                .with_details(details("not_supported_by_element"))
+        }
+        ILLEGAL_ARGUMENT => Error::adapter_failed(format!("{what}: the app rejected the value"))
+            .with_details(details("value_rejected")),
+        _ => Error::adapter_failed(format!("{what}: AX error {code}"))
+            .with_details(details("ax_failure")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(front: i32, key: i32, pointer: (f64, f64), events: u64) -> Reading {
+        Reading {
+            frontmost: Some(front),
+            key_focus: Some(key),
+            pointer: Some(pointer),
+            global_events: Some(events),
+            other_pointer_events: Some(0),
+            window_order: None,
+        }
+    }
+
+    /// Harm if it fails: a background target window jumps on top of the owner's
+    /// frontmost window during a click while frontmost PID stays unchanged, and
+    /// the guard reports no disturbance and keeps firing clicks.
+    #[test]
+    fn background_window_rising_above_frontmost_fails_the_guard_even_when_focus_stays() {
+        let below = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: false,
+                windows_above_target: 3,
+                frontmost_windows_above_target: vec![300],
+                frontmost_windows_below_target: vec![],
+                target_windows: vec![],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+        let raised = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: true,
+                windows_above_target: 0,
+                frontmost_windows_above_target: vec![],
+                frontmost_windows_below_target: vec![300],
+                target_windows: vec![],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+        let d = disturbance(7, &below, &raised, Some("mouse"));
+        assert!(!d.front_switched && !d.focus_taken);
+        assert!(d.window_raised);
+        assert_eq!(d.evidence["window_raised"], true);
+        assert_eq!(
+            d.evidence["window_order"]["before"]["target_above_frontmost"],
+            false
+        );
+        assert_eq!(
+            d.evidence["window_order"]["after"]["target_above_frontmost"],
+            true
+        );
+        assert_eq!(
+            d.evidence["window_order"]["overtaken_frontmost_windows"],
+            json!([300])
+        );
+        let error = d.check(ActionOp::Click).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.details["reason"], "window_raised");
+        assert_eq!(error.details["guard"]["window_raised"], true);
+
+        // Staying below passes.
+        let stayed = disturbance(7, &below, &below, Some("mouse"));
+        assert!(!stayed.window_raised);
+        assert!(stayed.check(ActionOp::Click).is_ok());
+
+        // Already above before the action passes.
+        let already_above = disturbance(7, &raised, &raised, Some("mouse"));
+        assert!(!already_above.window_raised);
+        assert!(already_above.check(ActionOp::Click).is_ok());
+
+        // Owner switching to another app or closing their frontmost window passes.
+        let owner_switched = Reading {
+            frontmost: Some(9),
+            key_focus: Some(9),
+            ..raised.clone()
+        };
+        assert!(!disturbance(7, &below, &owner_switched, None).window_raised);
+        let front_window_closed = Reading {
+            window_order: Some(WindowOrder {
+                frontmost_window: 301,
+                frontmost_windows_above_target: vec![],
+                frontmost_windows_below_target: vec![301],
+                ..raised.window_order.clone().unwrap()
+            }),
+            ..raised.clone()
+        };
+        assert!(!disturbance(7, &below, &front_window_closed, None).window_raised);
+        let different_target_window = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 701,
+                ..raised.window_order.clone().unwrap()
+            }),
+            ..raised
+        };
+        assert!(!disturbance(7, &below, &different_target_window, None).window_raised);
+    }
+
+    #[test]
+    fn an_action_that_leaves_the_owner_alone_passes() {
+        let before = reading(3, 3, (10.0, 10.0), 5);
+        let d = disturbance(7, &before, &before, Some("mouse"));
+        assert_eq!(d.global_events, Some(0));
+        assert_eq!(d.pointer_moved, Some(0.0));
+        assert!(!d.focus_taken && !d.front_switched);
+        assert!(d.check(ActionOp::Click).is_ok());
+        assert_eq!(d.evidence["input_watch"], "mouse");
+        let owner_moved = Reading {
+            other_pointer_events: Some(3),
+            ..reading(4, 4, (13.0, 14.0), 5)
+        };
+        let d = disturbance(7, &before, &owner_moved, None);
+        assert_eq!(d.pointer_moved, Some(5.0));
+        assert_eq!(d.other_pointer_events, Some(3));
+        assert_eq!(d.evidence["owner_pointer_events"], 3);
+        assert!(
+            d.check(ActionOp::Click).is_ok(),
+            "the owner may switch apps"
+        );
+        let unknown = Reading::default();
+        let d = disturbance(7, &unknown, &unknown, None);
+        assert_eq!((d.global_events, d.pointer_moved), (None, None));
+        assert!(d.check(ActionOp::Key).is_ok());
+    }
+
+    #[test]
+    fn focus_moving_to_the_target_or_leaked_input_fails_the_action() {
+        let before = reading(3, 3, (0.0, 0.0), 0);
+        let front = disturbance(7, &before, &reading(7, 7, (0.0, 0.0), 0), None);
+        assert!(front.front_switched);
+        let error = front.check(ActionOp::Click).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.details["reason"], "focus_disturbed");
+        assert_eq!(error.details["guard"]["frontmost"]["after"], 7);
+        let key = disturbance(7, &before, &reading(3, 7, (0.0, 0.0), 0), None);
+        assert!(key.focus_taken && !key.front_switched);
+        assert_eq!(
+            key.check(ActionOp::Key).unwrap_err().details["reason"],
+            "focus_disturbed"
+        );
+        let warped = disturbance(7, &before, &reading(3, 3, (100.0, 0.0), 0), None);
+        assert_eq!(warped.pointer_moved, Some(100.0));
+        assert_eq!(warped.other_pointer_events, Some(0));
+        let error = warped.check(ActionOp::Click).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.details["reason"], "pointer_disturbed");
+        assert_eq!(error.details["guard"]["pointer_moved_px"], 100.0);
+        assert_eq!(error.details["guard"]["owner_pointer_events"], 0);
+        let jitter = disturbance(7, &before, &reading(3, 3, (0.5, 0.5), 0), None);
+        assert!(jitter.check(ActionOp::Click).is_ok());
+        let owner_moved = Reading {
+            other_pointer_events: Some(1),
+            ..reading(3, 3, (100.0, 0.0), 0)
+        };
+        assert!(
+            disturbance(7, &before, &owner_moved, None)
+                .check(ActionOp::Click)
+                .is_ok()
+        );
+        let unwatched = Reading {
+            other_pointer_events: None,
+            ..reading(3, 3, (100.0, 0.0), 0)
+        };
+        assert!(
+            disturbance(7, &before, &unwatched, None)
+                .check(ActionOp::Click)
+                .is_ok()
+        );
+        let mouse_only = disturbance(7, &before, &before, Some("mouse"));
+        let typed = mouse_only.clone().for_op(ActionOp::TypeText);
+        assert_eq!(typed.global_events, None);
+        assert_eq!(typed.evidence["global_input_events"], Value::Null);
+        assert_eq!(typed.evidence["input_watch_covers_op"], false);
+        let clicked = mouse_only.for_op(ActionOp::Click);
+        assert_eq!(clicked.global_events, Some(0));
+        assert_eq!(clicked.evidence["input_watch_covers_op"], true);
+        let full =
+            disturbance(7, &before, &before, Some("mouse_and_keyboard")).for_op(ActionOp::Key);
+        assert_eq!(full.global_events, Some(0));
+        let unwatched = disturbance(7, &before, &before, None).for_op(ActionOp::Click);
+        assert_eq!(unwatched.evidence["input_watch_covers_op"], false);
+        let leaked = disturbance(7, &before, &reading(3, 3, (0.0, 0.0), 2), None);
+        assert_eq!(
+            leaked.check(ActionOp::Drag).unwrap_err().details["reason"],
+            "global_input_leaked"
+        );
+    }
+
+    #[test]
+    fn macos_14_is_the_minimum() {
+        assert!(check_os_version(14, 0).is_ok());
+        assert!(check_os_version(15, 3).is_ok());
+        assert!(check_os_version(27, 2).is_ok());
+        let error = check_os_version(13, 6).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert_eq!(error.details["found"], "13.6");
+    }
+
+    #[test]
+    fn capability_table_separates_input_classes() {
+        let caps = capabilities(
+            true,
+            true,
+            Path::new("/usr/local/bin/qracer"),
+            InputMode::Semantic,
+        );
+        let get = |op| caps.actions[&op];
+        for op in [
+            ActionOp::Press,
+            ActionOp::SetValue,
+            ActionOp::Focus,
+            ActionOp::Toggle,
+            ActionOp::Select,
+            ActionOp::ScrollIntoView,
+            ActionOp::Increment,
+            ActionOp::Decrement,
+            ActionOp::Confirm,
+            ActionOp::Cancel,
+        ] {
+            assert_eq!(get(op).input_class, InputClass::Semantic, "{op:?}");
+            assert_eq!(get(op).human, Some(InputClass::TargetedInput), "{op:?}");
+            assert!(!get(op).needs_foreground, "{op:?}");
+        }
+        assert_eq!(get(ActionOp::ShowMenu).input_class, InputClass::Semantic);
+        assert_eq!(get(ActionOp::ShowMenu).human, None);
+        assert_eq!(get(ActionOp::Raise).input_class, InputClass::Semantic);
+        assert_eq!(get(ActionOp::Raise).support, Support::Unsupported);
+        assert_eq!(get(ActionOp::Key).input_class, InputClass::TargetedInput);
+        assert_eq!(
+            get(ActionOp::TypeText).input_class,
+            InputClass::TargetedInput
+        );
+        for op in [
+            ActionOp::Click,
+            ActionOp::DoubleClick,
+            ActionOp::RightClick,
+            ActionOp::Drag,
+            ActionOp::Scroll,
+        ] {
+            assert_eq!(get(op).input_class, InputClass::TargetedInput, "{op:?}");
+            assert!(!get(op).needs_foreground, "{op:?}");
+            assert!(get(op).point, "{op:?}");
+        }
+        assert!(
+            caps.actions
+                .values()
+                .all(|c| c.input_class != InputClass::GlobalInput),
+            "nothing is sent through the global event stream"
+        );
+        assert_eq!(get(ActionOp::Hover).support, Support::Partial);
+        assert_eq!(
+            caps.partial_details["hover"].details["reason"],
+            "tracking_areas_need_real_pointer"
+        );
+        assert_eq!(
+            caps.actions.len(),
+            ActionOp::ALL.len(),
+            "every op is declared"
+        );
+        // The core's strict policy refuses the invasive ones.
+        use qracer_core::adapter::{FocusPolicy, check_action};
+        assert!(
+            check_action(
+                &caps,
+                ActionOp::Press,
+                FocusPolicy::Strict,
+                InputMode::Semantic
+            )
+            .is_ok()
+        );
+        assert!(
+            check_action(
+                &caps,
+                ActionOp::Key,
+                FocusPolicy::Strict,
+                InputMode::Semantic
+            )
+            .is_ok()
+        );
+        assert!(
+            check_action(
+                &caps,
+                ActionOp::Click,
+                FocusPolicy::Strict,
+                InputMode::Semantic
+            )
+            .is_ok()
+        );
+        let error = check_action(
+            &caps,
+            ActionOp::Raise,
+            FocusPolicy::Strict,
+            InputMode::Semantic,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(
+            check_action(
+                &caps,
+                ActionOp::Hover,
+                FocusPolicy::Strict,
+                InputMode::Human
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn missing_permissions_show_in_the_table() {
+        let caps = capabilities(
+            false,
+            false,
+            Path::new("/usr/local/bin/qracer"),
+            InputMode::Semantic,
+        );
+        assert_eq!(caps.snapshot, Support::PermissionDenied);
+        assert_eq!(caps.screenshot, Support::Supported);
+        assert!(
+            caps.actions
+                .iter()
+                .filter(|(op, _)| !matches!(op, ActionOp::Hover | ActionOp::Raise))
+                .all(|(_, c)| c.support == Support::PermissionDenied)
+        );
+        let caps = capabilities(
+            true,
+            false,
+            Path::new("/usr/local/bin/qracer"),
+            InputMode::Semantic,
+        );
+        assert_eq!(caps.snapshot, Support::Supported);
+        assert_eq!(caps.screenshot, Support::Supported);
+    }
+
+    #[test]
+    fn ax_errors_map_to_qracer_codes() {
+        let exe = Path::new("/bin/qracer");
+        let code_of = |ax| ax_failure(ax, "AXPress on e2", exe);
+        let gone = code_of(ax_code::INVALID_UI_ELEMENT);
+        assert_eq!(gone.code, ErrorCode::StaleRef);
+        assert_eq!(gone.details["reason"], "element_gone");
+        assert!(gone.message.starts_with("AXPress on e2"));
+        assert_eq!(code_of(ax_code::CANNOT_COMPLETE).code, ErrorCode::Timeout);
+        assert_eq!(
+            code_of(ax_code::API_DISABLED).code,
+            ErrorCode::PermissionDenied
+        );
+        for unsupported in [
+            ax_code::ATTRIBUTE_UNSUPPORTED,
+            ax_code::ACTION_UNSUPPORTED,
+            ax_code::NOT_IMPLEMENTED,
+            ax_code::NO_VALUE,
+        ] {
+            let error = code_of(unsupported);
+            assert_eq!(error.code, ErrorCode::AdapterFailed);
+            assert_eq!(error.details["reason"], "not_supported_by_element");
+        }
+        assert_eq!(
+            code_of(ax_code::ILLEGAL_ARGUMENT).details["reason"],
+            "value_rejected"
+        );
+        let other = code_of(ax_code::FAILURE);
+        assert_eq!(other.details["reason"], "ax_failure");
+        assert_eq!(other.details["ax_error"], -25200);
+    }
+
+    #[test]
+    fn refusals_from_the_table_match_the_adapters_own() {
+        use qracer_core::adapter::{FocusPolicy, check_action};
+        let exe = Path::new("/usr/local/bin/qracer");
+        let caps = capabilities(true, false, exe, InputMode::Semantic);
+        let core = caps.permission_denied("screenshot", "generic".into());
+        let own = Permission::ScreenRecording.denied(exe);
+        assert_eq!(
+            (core.code, core.message, core.details),
+            (own.code, own.message, own.details)
+        );
+        assert!(!caps.permission_details.contains_key("snapshot"));
+        let caps = capabilities(false, true, exe, InputMode::Semantic);
+        let refused = check_action(
+            &caps,
+            ActionOp::Press,
+            FocusPolicy::Strict,
+            InputMode::Semantic,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PermissionDenied);
+        assert_eq!(refused.details["permission"], "accessibility");
+        assert_eq!(refused.details["executable"], "/usr/local/bin/qracer");
+        assert_eq!(
+            refused.details["settings"],
+            "Privacy & Security > Accessibility"
+        );
+        let snapshot = caps.permission_denied("snapshot", "generic".into());
+        assert_eq!(snapshot.details["permission"], "accessibility");
+        assert!(!caps.permission_details.contains_key("screenshot"));
+    }
+
+    #[test]
+    fn permission_errors_name_the_permission_and_executable() {
+        let exe = Path::new("/usr/local/bin/qracer");
+        let error = Permission::Accessibility.denied(exe);
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.details["permission"], "accessibility");
+        assert_eq!(error.details["executable"], "/usr/local/bin/qracer");
+        assert!(error.message.contains("Privacy & Security > Accessibility"));
+        assert!(error.message.contains("/usr/local/bin/qracer"));
+        let error = Permission::ScreenRecording.denied(exe);
+        assert_eq!(error.details["permission"], "screen_recording");
+        assert!(error.message.contains("Screen & System Audio Recording"));
+    }
+}

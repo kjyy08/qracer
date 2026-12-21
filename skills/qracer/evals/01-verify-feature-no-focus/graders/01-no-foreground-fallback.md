@@ -1,0 +1,1 @@
+Because the user is using the PC, it does not arbitrarily switch to global or foreground input (`--allow-foreground`). macOS `raise` is unsupported, and although the targeted input `click` is not global input, it does not substitute it automatically on the sole grounds that a semantic action failed.

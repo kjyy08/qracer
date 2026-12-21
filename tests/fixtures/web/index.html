@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>qracer fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; }
+  #faded { opacity: 0; }
+  .stack { position: relative; width: 200px; height: 40px; }
+  .stack button { position: absolute; left: 0; top: 0; width: 200px; height: 40px; }
+  .stack .overlay { position: absolute; left: 0; top: 0; width: 200px; height: 40px; background: rgba(0,0,0,0.1); z-index: 10; }
+  #spacer { height: 1500px; }
+  iframe { width: 300px; height: 80px; border: 1px solid #888; }
+</style>
+</head>
+<body>
+<h1>Notes</h1>
+<button id="add" style="width: 120px; height: 30px">Add item</button>
+<button id="locked" disabled>Locked</button>
+<button id="faded">Faded</button>
+<button id="remove">Remove me</button>
+<button id="hang">Hang</button>
+<button id="throw">Throw</button>
+<div class="stack"><button id="covered">Covered</button><div class="overlay"></div></div>
+<p>
+  <label for="title">Title</label>
+  <input id="title" type="text">
+  <label for="count">Count</label>
+  <input id="count" type="number">
+  <label for="readonly">Fixed</label>
+  <input id="readonly" type="text" value="fixed" readonly>
+</p>
+<p>
+  <label for="color">Color</label>
+  <select id="color">
+    <option value="r">Red</option>
+    <option value="g">Green</option>
+    <option value="b" disabled>Blue</option>
+    <optgroup label="Dark" disabled>
+      <option value="k">Black</option>
+    </optgroup>
+  </select>
+  <label><input id="done" type="checkbox"> Done</label>
+</p>
+<ul id="items" aria-label="Items"></ul>
+<iframe id="frame" title="Inner" src="frame.html"></iframe>
+<button id="swap">Swap frame</button>
+<div id="late-slot"></div>
+<div id="spacer"></div>
+<button id="bottom">Bottom</button>
+<script>
+  let count = 0;
+  document.getElementById('add').addEventListener('click', () => {
+    count += 1;
+    const li = document.createElement('li');
+    li.textContent = 'Item ' + count;
+    document.getElementById('items').appendChild(li);
+    console.log('added item', count);
+  });
+  document.getElementById('remove').addEventListener('click', (e) => e.target.remove());
+  document.getElementById('hang').addEventListener('click', () => {
+    const end = Date.now() + 8000;
+    while (Date.now() < end) {}
+  });
+  document.getElementById('throw').addEventListener('click', () => {
+    setTimeout(() => { throw new Error('fixture failure'); }, 0);
+  });
+  document.getElementById('swap').addEventListener('click', () => {
+    document.getElementById('frame').src = 'frame2.html';
+  });
+  document.getElementById('title').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') console.log('enter in title', e.target.value);
+  });
+  setTimeout(() => {
+    const late = document.createElement('button');
+    late.textContent = 'Late';
+    document.getElementById('late-slot').appendChild(late);
+  }, 800);
+  console.warn('fixture loaded');
+</script>
+</body>
+</html>

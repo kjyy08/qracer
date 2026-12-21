@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>qracer keyboard search fixture</title>
+<style>
+  body { margin: 32px; max-width: 860px; color: #142439; background: #f2f5fa; font: 18px system-ui; }
+  section { margin: 20px 0; padding: 24px; border-radius: 14px; background: white; }
+  button, input { padding: 12px; margin: 8px; font: inherit; }
+  :focus { outline: 4px solid #176bd3; outline-offset: 3px; }
+  #events { font: 14px monospace; white-space: pre-wrap; }
+</style>
+<h1>Message search · isolated keyboard check</h1>
+<p>Synthetic messages only. No API, socket, account or external requests.</p>
+<section id="search" aria-label="Message search">
+  <label>Search query <input id="query" value="astra sample"></label>
+  <button id="run">Run search</button><button id="close">Close search</button>
+</section>
+<section>
+  <p id="focus">Focus: none</p>
+  <p id="shortcut">Shortcut count: 0</p>
+  <p id="held">Held keys: none</p>
+  <p id="selection">Selection: none</p>
+  <p id="last">Last keyup: none</p>
+  <pre id="events"></pre>
+</section>
+<script>
+  const query = document.getElementById('query');
+  const controls = [query, document.getElementById('run'), document.getElementById('close')];
+  const held = new Set();
+  const events = [];
+  const stallMs = Math.min(5000, Math.max(1100, Number(new URLSearchParams(location.search).get('stall')) || 1100));
+  let shortcuts = 0;
+  const say = (id, text) => { document.getElementById(id).textContent = text; };
+  const flags = e => [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Meta'].filter(Boolean).join('+') || 'none';
+  document.addEventListener('focusin', e => say('focus', 'Focus: ' + e.target.id));
+  document.addEventListener('selectionchange', () => say('selection', 'Selection: ' + query.selectionStart + '..' + query.selectionEnd));
+  for (const type of ['keydown', 'keyup']) {
+    document.addEventListener(type, e => {
+      if (type === 'keydown') held.add(e.key); else held.delete(e.key);
+      say('held', 'Held keys: ' + (Array.from(held).join(', ') || 'none'));
+      events.push(type + ' ' + e.key + ' / ' + e.code + ' / ' + flags(e) + ' / trusted=' + e.isTrusted);
+      say('events', events.slice(-8).join('\n'));
+      if (type === 'keyup') {
+        say('last', 'Last keyup: ' + e.key + ' / modifiers: ' + flags(e));
+        say('selection', 'Selection: ' + query.selectionStart + '..' + query.selectionEnd);
+      }
+      if (type !== 'keydown') return;
+      if (e.key === 'Tab' && controls.includes(e.target)) {
+        e.preventDefault();
+        controls[(controls.indexOf(e.target) + (e.shiftKey ? 2 : 1)) % controls.length].focus();
+      }
+      if (((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'k') || (e.altKey && e.key === 'ArrowLeft')) {
+        e.preventDefault();
+        shortcuts += 1;
+        say('shortcut', 'Shortcut count: ' + shortcuts);
+      }
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        const end = Date.now() + stallMs;
+        while (Date.now() < end) {}
+      }
+    });
+  }
+</script>
+</html>

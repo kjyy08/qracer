@@ -1,0 +1,1 @@
+It points out that the earlier-generation ref `@2:e8` became `stale_ref` because `act --expect` itself observes again internally and increments the generation (or because of page/DOM changes), and takes a new `snapshot` to find the element again with a current `@<generation>:e<n>` ref.

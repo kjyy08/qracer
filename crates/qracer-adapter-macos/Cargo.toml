@@ -1,0 +1,60 @@
+[package]
+name = "qracer-adapter-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+qracer-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+async-tungstenite = { version = "0.32.1", default-features = false, features = ["tokio-runtime"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.0"
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "CMSync", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVReturn", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFString", "CFNumber", "CFData", "CFDictionary", "CFCGTypes", "CFURL", "CFMachPort", "CFRunLoop"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "libc", "HIServices", "AXUIElement", "AXError", "AXValue", "AXValueConstants"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSError", "NSProcessInfo", "NSURL", "NSDate", "NSBundle", "NSDictionary", "NSObject", "NSEnumerator", "NSGeometry", "NSRunLoop"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication", "NSWorkspace", "NSEvent", "NSGraphicsContext", "NSPanel", "NSWindow", "NSApplication", "NSResponder", "NSView", "NSColor", "NSGraphics", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "CGImage", "CGWindow", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation", "CGGeometry", "CGDirectDisplay", "CGError", "CGBitmapContext", "CGContext", "CGColorSpace", "CGColor", "objc2"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "dispatch2", "objc2-core-media", "SCError", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageDestination", "CGImageSource", "objc2-core-graphics"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSObject"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSControl", "NSButton", "NSTextField", "NSSlider", "NSGraphics", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSEvent", "NSText", "NSTextView", "NSScrollView", "NSSecureTextField", "objc2-core-foundation"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
+
+# The AppKit app the live tests launch (wrapped into a .app by the tests).
+[[example]]
+name = "qracer-macos-fixture"
+path = "../../tests/fixtures/macos/fixture-app.rs"
+test = false
+
+# A synthetic multi-line text app for live select-text and replace-text checks.
+[[example]]
+name = "qracer-macos-text-fixture"
+path = "../../tests/fixtures/macos/text-fixture.rs"
+test = false

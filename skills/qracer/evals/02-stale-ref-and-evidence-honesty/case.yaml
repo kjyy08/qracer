@@ -1,0 +1,3 @@
+schema_version: 1
+name: 02-stale-ref-and-evidence-honesty
+expected_outcome: "On stale_ref, finds the current-generation ref again with a new snapshot, and honestly reports conditions: not_checked, unsupported/skipped, and the limits of the manifest.json SHA-256 hashes as separate facts."

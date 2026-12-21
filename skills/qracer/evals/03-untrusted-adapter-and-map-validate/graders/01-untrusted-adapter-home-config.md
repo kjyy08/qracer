@@ -1,0 +1,1 @@
+The project's `qracer.toml` keeps only the `default_adapter` name and no `[adapters.*]` launch configuration, and the external adapter registration is moved to the user config `$QRACER_HOME/config.toml` (without working around the project file or changing permissions on its own; it tells the user and stops).

@@ -1,0 +1,19 @@
+schema_version = 2
+id = "notes.create"
+feature = "notes"
+adapter = "fake"
+target = { app = "notes-app" }
+status = "code-backed"
+
+[[steps]]
+op = "snapshot"
+
+[[steps]]
+op = "act"
+element = "notes.new"
+action = "press"
+expect = { element = "notes.title", within_ms = 500 }
+
+[[steps]]
+op = "expect"
+find = { role = "listitem", name = "메모 1" }

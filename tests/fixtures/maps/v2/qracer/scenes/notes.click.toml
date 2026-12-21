@@ -1,0 +1,11 @@
+schema_version = 2
+id = "notes.click"
+feature = "notes"
+adapter = "fake"
+target = { app = "notes-app" }
+
+[[steps]]
+op = "act"
+element = "notes.new"
+action = "click"
+allow_foreground = true

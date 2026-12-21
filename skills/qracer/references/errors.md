@@ -1,0 +1,47 @@
+# Warnings, error codes and the daemon
+
+## Warnings (`warnings`)
+
+If a result has a top-level `warnings` array, read it first. Each entry has `code`, `message`, `hint` and `details` (the original adapter note). In text mode they appear on standard error as `warning[<code>]: ... (hint: ...)`. The same notes are also kept in `diagnostics.notes` in the evidence.
+
+| `code` | Meaning | What to do |
+|---|---|---|
+| `observation_stale` | A covered window may have stopped drawing | Re-check a new frame and accessibility values before trusting the observation |
+| `tree_collapsed` | The accessibility tree does not match the window (empty window, a single element covering the whole window, a sharp drop in node count). `reason`, `details.nodes` and `details.baseline` | Do not trust refs; confirm with `shot` and press with `--at s<N>:x,y`. Report it as a collapse |
+| `tree_shrunk` | The node count dropped to 40–50% of the recent baseline with almost no new labels (`node_count_halved`). Comes with `window_size_changed` | `snapshot` again after a moment. If unchanged, cross-check with `shot`. Do not conclude it is a collapse; report it as a candidate |
+| `unknown_feature` · `unknown_scene` | The `--feature` or `--scene` of `prepare --root <map>` is not in the map (exit 0) | Check the ids with `qracer map list` and `map validate` |
+| `project_prepare_ignored` | The `[prepare]` section of the project `qracer.toml` was not applied (`not_allowed`, `adapter_kind`, `over_user_limit`) | Tell the user. To apply it, the user writes an allowance into `$QRACER_HOME/config.toml` |
+| `semantic_fallback` | Human input was requested but a semantic action was used (`details.reason`: `no_human_path`, `no_frame`, `not_text_field`, `not_focused`, `no_stepper_arrow`, `no_scroll_area`, etc.) | Report it as a semantic action. If only human input may pass, use `--no-fallback` |
+| `requires_unchecked` | The `requires` (preconditions such as being logged in) of a `map run` scene were not checked | Check the preconditions yourself and note them in the report |
+| `private_window` | A private browsing window is visible, so the session was protected automatically | `protect end` only when the user has judged that the window shows nothing sensitive |
+| `screen_recording_indicator` | OS capture turned on the recording indicator | Note in the report that the indicator was visible to the user |
+
+## Error codes
+
+Exit codes: 0 success, 1 execution failure (adapter error, unmet condition), 2 usage or validation error, 3 daemon connection failure or version mismatch.
+
+| `error.code` | What to do |
+|---|---|
+| `invalid_args` | Fix the arguments. Read `details.reason` |
+| `map_invalid` | Fix the file:line entries in `details.errors[]` |
+| `session_not_found` | The session was cleaned up or the daemon restarted. Start from `prepare` |
+| `stale_ref` | `snapshot` again (`shot` again for coordinates). If `details.reason` is `app_exited`, `pid_reused` or `target_exited`, start a new session |
+| `unsupported` | The action is not available for that adapter or target. Use another path and report it as unsupported |
+| `permission_denied` | A permission (`details.permission`, `details.executable`) or a protected interval (`protected_interval`). qracer does not open permission dialogs. After the user grants it in System Settings, restart the daemon with `qracer daemon stop` |
+| `focus_required` | Switch to a semantic action, or use `--allow-foreground` only with the user's permission |
+| `timeout` | Check `details.action_dispatched`. If `true`, do not resend; observe |
+| `adapter_failed` | Read `details.reason` (`covered`, `user_intervention`, `focus_disturbed`, `app_not_running`, etc.) |
+| `output_limit` | The external adapter exceeded its output limit |
+| `daemon_unavailable` | Could not connect to the daemon. `qracer daemon status` |
+| `version_mismatch` | A daemon of a different version or build (`build_mismatch`) has open sessions. `cleanup` with the qracer that opened them, or `qracer daemon stop` (cleans up all sessions) and retry. With no open sessions, it switches to the new build's daemon automatically |
+| `untrusted_adapter_config` | Adapter configuration is in a project file, or the owner or permissions of the user config are wrong. Tell the user and stop |
+
+## Daemon
+
+```sh
+qracer daemon status   # whether it is running, PID, open sessions
+qracer daemon stop     # clean up sessions, seal bundles, then exit
+```
+
+- The daemon starts on its own with the first command and shuts down after 15 minutes without sessions (change with `QRACER_DAEMON_IDLE_SECS`). It does not shut down while sessions are open.
+- `QRACER_HOME` changes the state folder (defaults: macOS `~/Library/Application Support/qracer`, Windows `%LOCALAPPDATA%\qracer`, Linux `$XDG_STATE_HOME/qracer`).
