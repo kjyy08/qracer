@@ -36,7 +36,7 @@ Read the three states separately; never merge them into a single "success" in a 
 
 ## Latency and safety aggregation
 
-Every session step records monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/`act_batch`), matching the CLI reply identically. Aggregate one or more bundles or an evidence root directory with:
+Every recorded session step in `steps.jsonl` carries monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/`act_batch`), matching the CLI reply identically (including error replies in `error.details.timing_ms`). Pre-record refusals rejected before a step is created—such as `shot` refused during a protected interval (`reason: "protected_interval"`), closed/unknown session errors, or `wait --after` validation refusals—append no `steps.jsonl` row. Aggregate one or more bundles or an evidence root directory with:
 
 ```sh
 qracer evidence stats <bundle-or-root...> --json
