@@ -855,7 +855,13 @@ never mixed into `detail.events`, while `detail.synthetic_activation` is `true`
 and `deactivation_wait_limit_ms` is `0`) so AppKit does not order the
 background window above the owner's frontmost window.
 Unconfirmed per-action activation waits 300 ms before deactivation; steady
-`flutter` sessions do not deactivate between actions. Confirmed text delivery
+`flutter` sessions do not deactivate between actions. When `act` is called
+with `--expect` or `--require-effect`, the daemon sets `observe_effect: false`
+on `ActRequest` so the adapter skips redundant internal window-digest polling;
+**exception (`synthetic && !steady`)**: non-steady synthetic activation (such
+as background `electron`) still runs the bounded window-digest wait even when
+`observe_effect` is `false`, because it must wait until the target processes
+the input before sending synthetic deactivation. Confirmed text delivery
 when the action sent a new synthetic activation is reported as
 `detail.activation_acknowledged: true`; when no new synthetic activation was
 sent (already frontmost, or reusing an already-held steady `flutter`

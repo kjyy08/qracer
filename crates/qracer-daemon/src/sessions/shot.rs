@@ -27,7 +27,7 @@ impl SessionTable {
                 None => None,
             };
             let adapter_started = Instant::now();
-            let shot = session
+            let shot_result = session
                 .adapter
                 .screenshot(ShotRequest {
                     allow_system_capture: params.allow_system_capture,
@@ -36,8 +36,9 @@ impl SessionTable {
                     element,
                     dest: dest.clone(),
                 })
-                .await?;
+                .await;
             adapter_ms = adapter_started.elapsed().as_millis() as u64;
+            let shot = shot_result?;
             if shot.path != dest {
                 std::fs::copy(&shot.path, &dest).map_err(|e| {
                     Error::adapter_failed(format!(
@@ -135,6 +136,7 @@ impl SessionTable {
             "total": step_started.elapsed().as_millis() as u64,
             "adapter": adapter_ms,
         });
+        let result = result.map_err(|error| attach_error_timing(error, &timing_ms));
         session.record(
             "shot",
             request,

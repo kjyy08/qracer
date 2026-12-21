@@ -235,6 +235,7 @@ impl SessionTable {
             "adapter": adapter_ms,
             "preflight": preflight_ms,
         });
+        let result = result.map_err(|error| attach_error_timing(error, &timing_ms));
         session.record(
             "prepare",
             request,

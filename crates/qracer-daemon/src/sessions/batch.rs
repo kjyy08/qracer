@@ -67,12 +67,9 @@ impl SessionTable {
             fields.privacy = with_interval(resolved_privacy(&session, generation, &items), &interval);
             let fingerprint = if by_fingerprint {
                 let fp_started = Instant::now();
-                let fp = session
-                    .fingerprint(generation, None)
-                    .await
-                    .map_err(|error| fingerprint_error(error, false))?;
+                let fp_result = session.fingerprint(generation, None).await;
                 timing.pre_fingerprint_ms = fp_started.elapsed().as_millis() as u64;
-                fp
+                fp_result.map_err(|error| fingerprint_error(error, false))?
             } else {
                 None
             };
@@ -83,6 +80,8 @@ impl SessionTable {
             session.begin_dispatch(Dispatch {
                 request: &request,
                 ts_start: &ts_start,
+                step_started,
+                timing,
                 fields: &mut fields,
                 delivery: &mut delivery,
                 request_id: params.request_id.as_ref(),
@@ -92,7 +91,7 @@ impl SessionTable {
                 dispatch_requested_at: &dispatch_requested_at,
             });
             let adapter_started = Instant::now();
-            let outcome = session
+            let outcome_result = session
                 .adapter
                 .act_batch(ActBatchRequest {
                     session: session.context.clone(),
@@ -102,11 +101,21 @@ impl SessionTable {
                     focus_policy: policy,
                     fallback: !params.no_fallback,
                 })
-                .await?;
+                .await;
             timing.adapter_ms = adapter_started.elapsed().as_millis() as u64;
+            let adapter_returned_at = now();
+            let adapter_returned_mono_ms = qracer_core::adapter::monotonic_ms();
+            let outcome = match outcome_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    delivery["adapter_returned_at"] = json!(adapter_returned_at);
+                    delivery["adapter_returned_mono_ms"] = json!(adapter_returned_mono_ms);
+                    return Err(error);
+                }
+            };
             delivery["status"] = json!("adapter_returned");
-            delivery["adapter_returned_at"] = json!(now());
-            delivery["adapter_returned_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
+            delivery["adapter_returned_at"] = json!(adapter_returned_at);
+            delivery["adapter_returned_mono_ms"] = json!(adapter_returned_mono_ms);
             returned = Some(batch::dispatched_count(&outcome.steps));
             if let Some(state) = &outcome.state {
                 session.apply_state(state.clone());
@@ -131,26 +140,26 @@ impl SessionTable {
             check_steps(&planned, &outcome.steps, policy, outcome.foreground_switched)?;
             if let Some(pending) = session.pending_action.as_mut() {
                 pending.fields = fields.clone();
+                pending.timing = timing;
             }
             if let Some(before) = &fingerprint {
                 let post_fp_started = Instant::now();
-                observed_effect = Some(
-                    session
-                        .compare_fingerprint(
-                            Compare {
-                                before,
-                                generation,
-                                element: None,
-                                within,
-                                dispatch_requested_at: &dispatch_requested_at,
-                                dispatched,
-                            },
-                            &mut fields,
-                            &mut detail,
-                        )
-                        .await?,
-                );
+                let compared = session
+                    .compare_fingerprint(
+                        Compare {
+                            before,
+                            generation,
+                            element: None,
+                            within,
+                            dispatch_requested_at: &dispatch_requested_at,
+                            dispatched,
+                        },
+                        &mut fields,
+                        &mut detail,
+                    )
+                    .await;
                 timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
+                observed_effect = Some(compared?);
             }
             fields.detail = Some(detail);
             Ok((outcome, planned, within))

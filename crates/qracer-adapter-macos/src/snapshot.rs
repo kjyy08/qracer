@@ -37,38 +37,40 @@ impl MacosAdapter {
                 // How the window was read is a diagnostic, not part of what
                 // the app shows: kept out of the compared fingerprint.
                 let mut window_reads = Value::Null;
-                print["window"] = match target_window_bound(
-                    &app,
-                    selector.as_ref(),
-                    bound_window_id,
-                ) {
-                    Ok(window) => {
-                        window_guard::checked(
-                            &window,
-                            "reading the fingerprint window",
-                            || Ok(()),
-                        )?;
-                        let mut budget = Budget::new(PRINT_NODES, PRINT_DEPTH, PRINT_TIME);
-                        match walk_reusing(
-                            world,
-                            key,
-                            reuse,
-                            &window,
-                            Vec::new(),
-                            &mut budget,
-                            Scope::Content,
-                        ) {
-                            Ok((walk, reads)) => {
-                                let (nodes, digest) = tree::digest(&walk.root);
-                                let timed_out = budget.cuts().contains(&tree::Cut::Time);
-                                window_reads = reads;
-                                json!({"nodes": nodes, "digest": digest, "comparable": !timed_out})
+                print["window"] =
+                    match target_window_bound(&app, selector.as_ref(), bound_window_id) {
+                        Ok(window) => {
+                            window_guard::checked(
+                                &window,
+                                "reading the fingerprint window",
+                                || Ok(()),
+                            )?;
+                            let mut budget = Budget::new(PRINT_NODES, PRINT_DEPTH, PRINT_TIME);
+                            match walk_reusing(
+                                world,
+                                key,
+                                reuse,
+                                &window,
+                                Vec::new(),
+                                &mut budget,
+                                Scope::Content,
+                            ) {
+                                Ok((walk, reads)) => {
+                                    let (nodes, digest) = tree::digest(&walk.root);
+                                    let timed_out = budget.cuts().contains(&tree::Cut::Time);
+                                    window_reads = reads;
+                                    json!({
+                                        "nodes": nodes,
+                                        "digest": digest,
+                                        "comparable": !timed_out,
+                                        "window_number": ax::window_id(&window),
+                                    })
+                                }
+                                Err(code) => json!({"comparable": false, "ax_error": code}),
                             }
-                            Err(code) => json!({"comparable": false, "ax_error": code}),
                         }
-                    }
-                    Err(_) => json!({"present": false}),
-                };
+                        Err(_) => json!({"present": false}),
+                    };
                 print["focus"] = match ax::element_attribute(&app, "AXFocusedUIElement") {
                     Ok(Some(focused))
                         if selector.is_some()

@@ -123,12 +123,9 @@ impl SessionTable {
             };
             let fingerprint = if by_fingerprint {
                 let fp_started = Instant::now();
-                let fp = session
-                    .fingerprint(generation, element)
-                    .await
-                    .map_err(|error| fingerprint_error(error, false))?;
+                let fp_result = session.fingerprint(generation, element).await;
                 timing.pre_fingerprint_ms = fp_started.elapsed().as_millis() as u64;
-                fp
+                fp_result.map_err(|error| fingerprint_error(error, false))?
             } else {
                 None
             };
@@ -139,6 +136,8 @@ impl SessionTable {
             session.begin_dispatch(Dispatch {
                 request: &request,
                 ts_start: &ts_start,
+                step_started,
+                timing,
                 fields: &mut fields,
                 delivery: &mut delivery,
                 request_id: params.request_id.as_ref(),
@@ -148,7 +147,7 @@ impl SessionTable {
                 dispatch_requested_at: &dispatch_requested_at,
             });
             let adapter_started = Instant::now();
-            let mut outcome = session
+            let outcome_result = session
                 .adapter
                 .act(ActRequest {
                     session: session.context.clone(),
@@ -164,11 +163,21 @@ impl SessionTable {
                     fallback: !params.no_fallback,
                     observe_effect: by_fingerprint,
                 })
-                .await?;
+                .await;
             timing.adapter_ms = adapter_started.elapsed().as_millis() as u64;
+            let adapter_returned_at = now();
+            let adapter_returned_mono_ms = qracer_core::adapter::monotonic_ms();
+            let mut outcome = match outcome_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    delivery["adapter_returned_at"] = json!(adapter_returned_at);
+                    delivery["adapter_returned_mono_ms"] = json!(adapter_returned_mono_ms);
+                    return Err(error);
+                }
+            };
             delivery["status"] = json!("adapter_returned");
-            delivery["adapter_returned_at"] = json!(now());
-            delivery["adapter_returned_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
+            delivery["adapter_returned_at"] = json!(adapter_returned_at);
+            delivery["adapter_returned_mono_ms"] = json!(adapter_returned_mono_ms);
             if !outcome.detail.is_object() {
                 outcome.detail = json!({"adapter_detail": outcome.detail});
             }
@@ -194,22 +203,10 @@ impl SessionTable {
             check_outcome(&declared, policy, &outcome)?;
             if let Some(pending) = session.pending_action.as_mut() {
                 pending.fields = fields.clone();
+                pending.timing = timing;
             }
             if let Some(before) = &fingerprint {
-                let stale = outcome.detail["stale"] == true;
-                let adapter_confirmed = outcome
-                    .verification
-                    .as_ref()
-                    .filter(|v| !stale && v.effect == Some(Effect::Changed))
-                    .map(|v| {
-                        let basis = if v.effect_basis.is_empty() {
-                            vec!["adapter_effect".to_owned()]
-                        } else {
-                            v.effect_basis.clone()
-                        };
-                        (Effect::Changed, basis)
-                    });
-                if let Some((effect, basis)) = adapter_confirmed {
+                if let Some((effect, basis)) = reusable_adapter_effect(before, &outcome) {
                     let waited = outcome.detail["effect_latency_ms"]
                         .as_u64()
                         .unwrap_or_else(|| dispatched.elapsed().as_millis() as u64);
@@ -234,23 +231,22 @@ impl SessionTable {
                     observed_effect = Some((effect, basis));
                 } else {
                     let post_fp_started = Instant::now();
-                    observed_effect = Some(
-                        session
-                            .compare_fingerprint(
-                                Compare {
-                                    before,
-                                    generation,
-                                    element,
-                                    within,
-                                    dispatch_requested_at: &dispatch_requested_at,
-                                    dispatched,
-                                },
-                                &mut fields,
-                                &mut outcome.detail,
-                            )
-                            .await?,
-                    );
+                    let compared = session
+                        .compare_fingerprint(
+                            Compare {
+                                before,
+                                generation,
+                                element,
+                                within,
+                                dispatch_requested_at: &dispatch_requested_at,
+                                dispatched,
+                            },
+                            &mut fields,
+                            &mut outcome.detail,
+                        )
+                        .await;
                     timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
+                    observed_effect = Some(compared?);
                 }
             }
             fields.detail = Some(outcome.detail.clone()).filter(|d| !d.is_null());
@@ -349,6 +345,8 @@ pub(super) fn delivery_record(request_id: Option<&String>, ts_start: &str) -> Va
 pub(super) struct Dispatch<'a> {
     pub request: &'a Value,
     pub ts_start: &'a str,
+    pub step_started: Instant,
+    pub timing: ActTiming,
     pub fields: &'a mut StepFields,
     pub delivery: &'a mut Value,
     pub request_id: Option<&'a String>,
@@ -475,6 +473,8 @@ impl Session {
             seq,
             request: dispatch.request.clone(),
             ts_start: dispatch.ts_start.to_owned(),
+            started: dispatch.step_started,
+            timing: dispatch.timing,
             fields: dispatch.fields.clone(),
         });
         if let Some(request_id) = dispatch.request_id {
@@ -540,15 +540,33 @@ impl Session {
         let mut delivery = failed.delivery;
         delivery["completed_at"] = json!(now());
         delivery["completed_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
-        let mut detail = act_step.detail.take().unwrap_or_else(|| json!({}));
+        let mut detail = match act_step.detail.take() {
+            Some(Value::Object(map)) => Value::Object(map),
+            Some(Value::Null) | None => json!({}),
+            Some(other) => json!({"adapter_detail": other}),
+        };
+        let breakdown = detail
+            .get("adapter_timing_ms")
+            .or_else(|| {
+                error
+                    .details
+                    .get("detail")
+                    .and_then(|d| d.get("adapter_timing_ms"))
+            })
+            .or_else(|| error.details.get("adapter_timing_ms"))
+            .cloned();
         detail["delivery"] = delivery.clone();
-        let timing = failed
-            .timing
-            .to_value(failed.step_started.elapsed().as_millis() as u64, None);
+        let timing = failed.timing.to_value(
+            failed.step_started.elapsed().as_millis() as u64,
+            breakdown.as_ref(),
+        );
         detail["timing_ms"] = timing.clone();
         act_step.detail = Some(detail);
         if !error.details.is_object() {
-            error.details = json!({"adapter_details": error.details});
+            error.details = match error.details {
+                Value::Null => json!({}),
+                other => json!({"adapter_details": other}),
+            };
         }
         error.details["delivery"] = delivery.clone();
         error.details["timing_ms"] = timing;
@@ -790,6 +808,46 @@ pub(super) fn input_route(
     }
 }
 
+/// Whether the adapter's own post-action effect observation is trustworthy
+/// enough to skip a redundant daemon-side post-action `compare_fingerprint`:
+/// requires non-stale observation, concrete non-empty `effect_basis` and
+/// `detail.effect_observation_basis`, and a comparable pre-action window
+/// fingerprint matching the observed `window_number` (when both are reported).
+fn reusable_adapter_effect(
+    before: &Value,
+    outcome: &qracer_core::adapter::ActOutcome,
+) -> Option<(Effect, Vec<String>)> {
+    if outcome.detail["stale"] == true {
+        return None;
+    }
+    let verification = outcome.verification.as_ref()?;
+    if verification.effect != Some(Effect::Changed) || verification.effect_basis.is_empty() {
+        return None;
+    }
+    let has_observation_basis = outcome
+        .detail
+        .get("effect_observation_basis")
+        .and_then(Value::as_str)
+        .is_some_and(|basis| !basis.is_empty());
+    if !has_observation_basis {
+        return None;
+    }
+    let before_window = before.get("window")?;
+    if before_window.get("comparable") == Some(&Value::Bool(false))
+        || before_window.get("present") == Some(&Value::Bool(false))
+    {
+        return None;
+    }
+    if let (Some(before_win), Some(after_win)) = (
+        before_window.get("window_number").and_then(Value::as_i64),
+        outcome.detail.get("window_number").and_then(Value::as_i64),
+    ) && before_win != after_win
+    {
+        return None;
+    }
+    Some((Effect::Changed, verification.effect_basis.clone()))
+}
+
 pub(super) fn fingerprint_error(mut error: Error, dispatched: bool) -> Error {
     error.details["action_dispatched"] = json!(dispatched);
     error.details["phase"] = json!(if dispatched {
@@ -802,6 +860,8 @@ pub(super) fn fingerprint_error(mut error: Error, dispatched: bool) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use qracer_core::adapter::{ActOutcome, CleanupOutcome, PrepareOutcome, Shot, Snapshot};
     use qracer_core::fake_adapter::{BUTTON_NEW, FakeAdapter, TEXTBOX_TITLE};
@@ -1232,5 +1292,642 @@ mod tests {
         let raw_steps =
             std::fs::read_to_string(Path::new(&prepared.evidence_dir).join("steps.jsonl")).unwrap();
         assert!(!raw_steps.contains("PROTECTED-SECRET-XYZ"));
+    }
+
+    struct ParityErrorAdapter {
+        delay_ms: u64,
+        fail_prepare: bool,
+        fail_snapshot: bool,
+        fail_tab: bool,
+        fail_shot: bool,
+        fail_resume: bool,
+        resume_non_object: bool,
+        fail_act_secret: Option<String>,
+        fail_act_with_breakdown: bool,
+        fail_batch: bool,
+        fail_fingerprint_on: Option<usize>,
+        fingerprint_calls: AtomicUsize,
+    }
+
+    impl Default for ParityErrorAdapter {
+        fn default() -> Self {
+            Self {
+                delay_ms: 0,
+                fail_prepare: false,
+                fail_snapshot: false,
+                fail_tab: false,
+                fail_shot: false,
+                fail_resume: false,
+                resume_non_object: false,
+                fail_act_secret: None,
+                fail_act_with_breakdown: false,
+                fail_batch: false,
+                fail_fingerprint_on: None,
+                fingerprint_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for ParityErrorAdapter {
+        fn describe(&self) -> AdapterInfo {
+            let mut info = FakeAdapter.describe();
+            info.capabilities.batch = Support::Supported;
+            info
+        }
+        async fn prepare(&self, req: PrepareRequest) -> Result<PrepareOutcome> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            if self.fail_prepare {
+                return Err(Error::adapter_failed("prepare exploded")
+                    .with_details(json!({"reason": "prepare_boom"})));
+            }
+            FakeAdapter.prepare(req).await
+        }
+        async fn snapshot(&self, req: SnapshotRequest) -> Result<Snapshot> {
+            if self.fail_snapshot {
+                return Err(Error::adapter_failed("snapshot exploded")
+                    .with_details(json!({"reason": "snapshot_boom"})));
+            }
+            FakeAdapter.snapshot(req).await
+        }
+        async fn tabs(
+            &self,
+            req: qracer_core::adapter::TabRequest,
+        ) -> Result<qracer_core::adapter::TabReport> {
+            if self.fail_tab {
+                return Err(Error::adapter_failed("tabs exploded")
+                    .with_details(json!({"reason": "tabs_boom"})));
+            }
+            FakeAdapter.tabs(req).await
+        }
+        async fn screenshot(&self, req: ShotRequest) -> Result<Shot> {
+            if self.fail_shot {
+                return Err(Error::adapter_failed("shot exploded")
+                    .with_details(json!({"reason": "shot_boom"})));
+            }
+            FakeAdapter.screenshot(req).await
+        }
+        async fn resume(&self, req: ResumeRequest) -> Result<Option<Value>> {
+            if self.fail_resume {
+                return Err(Error::adapter_failed("resume exploded")
+                    .with_details(json!({"reason": "resume_boom"})));
+            }
+            if self.resume_non_object {
+                return Ok(Some(json!("plain-resume-status")));
+            }
+            FakeAdapter.resume(req).await
+        }
+        async fn fingerprint(&self, req: FingerprintRequest) -> Result<Option<Value>> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            let call = self
+                .fingerprint_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.fail_fingerprint_on == Some(call) {
+                return Err(Error::adapter_failed("minimized during fingerprint")
+                    .with_details(json!({"reason": "window_minimized"})));
+            }
+            FakeAdapter.fingerprint(req).await
+        }
+        async fn act(&self, req: ActRequest) -> Result<ActOutcome> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            if let Some(secret) = &self.fail_act_secret {
+                return Err(
+                    Error::adapter_failed(format!("failed while typing {secret}")).with_details(
+                        json!({
+                            "reason": "window_raised",
+                            "action_dispatched": true,
+                            "phase": "post_action_guard",
+                            "retry": "observe_only",
+                            "raw_secret": secret,
+                            "detail": {
+                                "value_after": secret,
+                                "adapter_timing_ms": {"deliver": 11, "focus_settle": 7}
+                            }
+                        }),
+                    ),
+                );
+            }
+            if self.fail_act_with_breakdown {
+                return Err(
+                    Error::adapter_failed("post guard failed").with_details(json!({
+                        "reason": "window_raised",
+                        "action_dispatched": true,
+                        "phase": "post_action_guard",
+                        "retry": "observe_only",
+                        "detail": {
+                            "adapter_timing_ms": {"deliver": 12, "focus_settle": 8}
+                        }
+                    })),
+                );
+            }
+            FakeAdapter.act(req).await
+        }
+        async fn act_batch(
+            &self,
+            req: qracer_core::batch::ActBatchRequest,
+        ) -> Result<qracer_core::batch::ActBatchOutcome> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            if self.fail_batch {
+                return Err(Error::adapter_failed("batch exploded").with_details(json!({
+                    "reason": "window_raised",
+                    "action_dispatched": true,
+                    "phase": "post_action_guard",
+                    "retry": "observe_only",
+                })));
+            }
+            FakeAdapter.act_batch(req).await
+        }
+        async fn cleanup(&self, req: CleanupRequest) -> Result<CleanupOutcome> {
+            FakeAdapter.cleanup(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn error_replies_and_evidence_steps_share_identical_timing_ms_across_ops() {
+        let temp = tempfile::tempdir().unwrap();
+        let make_params = |adapter: &str| PrepareParams {
+            checks: None,
+            feature_map: None,
+            adapter: AdapterSpec {
+                name: adapter.into(),
+                kind: adapter.into(),
+                config: json!({}),
+            },
+            target: json!("demo"),
+            feature_id: None,
+            scene_id: None,
+            evidence_dir: None,
+            wait_for_app_ms: None,
+            defaults: None,
+            link_session: None,
+            sandbox: None,
+            sandbox_up: None,
+        };
+
+        // 1. Failing prepare: error.details.timing_ms == step.detail.timing_ms == step.result.error.details.timing_ms
+        let mut reg = AdapterRegistry::new();
+        reg.register_shared(
+            "fail_prep",
+            Arc::new(ParityErrorAdapter {
+                fail_prepare: true,
+                ..Default::default()
+            }),
+        );
+        let table = SessionTable::new(reg, temp.path().join("prep"));
+        let err = table.prepare(make_params("fail_prep")).await.unwrap_err();
+        let evidence_dir = PathBuf::from(err.details["evidence_dir"].as_str().unwrap());
+        let steps = qracer_core::evidence::read_steps(&evidence_dir).unwrap();
+        let prep_step = steps.last().unwrap();
+        assert!(
+            err.details["timing_ms"]["total"].as_u64().is_some(),
+            "prepare err missing timing_ms: {err:?}"
+        );
+        assert_eq!(
+            Some(&err.details["timing_ms"]),
+            prep_step.detail.as_ref().and_then(|d| d.get("timing_ms"))
+        );
+        assert_eq!(
+            &err.details["timing_ms"],
+            &prep_step.result.error.as_ref().unwrap().details["timing_ms"]
+        );
+
+        // 2. Failing snapshot, tab, wait, shot, resume + non-object resume success
+        let mut reg = AdapterRegistry::new();
+        reg.register_shared(
+            "ops",
+            Arc::new(ParityErrorAdapter {
+                fail_snapshot: true,
+                fail_tab: true,
+                fail_shot: true,
+                fail_resume: true,
+                ..Default::default()
+            }),
+        );
+        reg.register_shared(
+            "resume_str",
+            Arc::new(ParityErrorAdapter {
+                resume_non_object: true,
+                ..Default::default()
+            }),
+        );
+        let table = SessionTable::new(reg, temp.path().join("ops"));
+        let prepared = table.prepare(make_params("ops")).await.unwrap();
+        let session = prepared.session.clone();
+
+        let snap_err = table
+            .snapshot(SnapshotParams {
+                session: session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap_err();
+        let tab_err = table
+            .tab(qracer_core::protocol::TabParams {
+                session: session.clone(),
+                switch: None,
+                allow_foreground: false,
+            })
+            .await
+            .unwrap_err();
+        let wait_err = table
+            .wait(WaitParams {
+                session: session.clone(),
+                expect: Expectation::from_pairs(&["role=textbox"]).unwrap(),
+                within_ms: 0,
+                after: None,
+                scene: None,
+            })
+            .await
+            .unwrap_err();
+        let shot_err = table
+            .shot(ShotParams {
+                session: session.clone(),
+                element_ref: None,
+                allow_system_capture: false,
+                scene: None,
+            })
+            .await
+            .unwrap_err();
+        let resume_err = table
+            .resume(ResumeParams {
+                session: session.clone(),
+            })
+            .await
+            .unwrap_err();
+
+        let steps = qracer_core::evidence::read_steps(Path::new(&prepared.evidence_dir)).unwrap();
+        for (op, err) in [
+            ("snapshot", snap_err),
+            ("tab", tab_err),
+            ("wait", wait_err),
+            ("shot", shot_err),
+            ("resume", resume_err),
+        ] {
+            let step = steps.iter().find(|s| s.op == op).unwrap();
+            assert!(
+                err.details["timing_ms"]["total"].as_u64().is_some(),
+                "{op} error reply missing timing_ms: {err:?}"
+            );
+            assert_eq!(
+                Some(&err.details["timing_ms"]),
+                step.detail.as_ref().and_then(|d| d.get("timing_ms")),
+                "{op} reply timing_ms != step.detail.timing_ms"
+            );
+            assert_eq!(
+                &err.details["timing_ms"],
+                &step.result.error.as_ref().unwrap().details["timing_ms"],
+                "{op} reply timing_ms != step.result.error.details.timing_ms"
+            );
+        }
+
+        // 3. Non-object resume detail preserves timing_ms in steps.jsonl
+        let prep_res = table.prepare(make_params("resume_str")).await.unwrap();
+        let resumed = table
+            .resume(ResumeParams {
+                session: prep_res.session.clone(),
+            })
+            .await
+            .unwrap();
+        let res_steps =
+            qracer_core::evidence::read_steps(Path::new(&prep_res.evidence_dir)).unwrap();
+        let res_step = res_steps.iter().find(|s| s.op == "resume").unwrap();
+        assert_eq!(
+            resumed.timing_ms.as_ref(),
+            res_step.detail.as_ref().and_then(|d| d.get("timing_ms")),
+            "non-object resume detail dropped timing_ms: {:?}",
+            res_step.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_and_interrupted_actions_preserve_nonzero_elapsed_phase_timings() {
+        let temp = tempfile::tempdir().unwrap();
+        let make_params = |adapter: &str| PrepareParams {
+            checks: None,
+            feature_map: None,
+            adapter: AdapterSpec {
+                name: adapter.into(),
+                kind: adapter.into(),
+                config: json!({}),
+            },
+            target: json!("demo"),
+            feature_id: None,
+            scene_id: None,
+            evidence_dir: None,
+            wait_for_app_ms: None,
+            defaults: None,
+            link_session: None,
+            sandbox: None,
+            sandbox_up: None,
+        };
+
+        let mut reg = AdapterRegistry::new();
+        reg.register_shared(
+            "slow_act_err",
+            Arc::new(ParityErrorAdapter {
+                delay_ms: 25,
+                fail_act_with_breakdown: true,
+                fail_batch: true,
+                ..Default::default()
+            }),
+        );
+        reg.register_shared(
+            "slow_fp_pre",
+            Arc::new(ParityErrorAdapter {
+                delay_ms: 25,
+                fail_fingerprint_on: Some(1),
+                ..Default::default()
+            }),
+        );
+        reg.register_shared(
+            "slow_fp_post",
+            Arc::new(ParityErrorAdapter {
+                delay_ms: 25,
+                fail_fingerprint_on: Some(2),
+                ..Default::default()
+            }),
+        );
+        let table = SessionTable::new(reg, temp.path().to_owned());
+
+        // a) act failure records adapter_ms, adapter_returned_mono_ms, adapter_breakdown
+        let prep = table.prepare(make_params("slow_act_err")).await.unwrap();
+        table
+            .snapshot(SnapshotParams {
+                session: prep.session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        let err = table
+            .act(ActParams {
+                element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                ..act_params(prep.session.clone())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.details["timing_ms"]["adapter"].as_u64().unwrap_or(0) >= 15,
+            "adapter_ms was lost on error: {err:?}"
+        );
+        assert!(
+            err.details["delivery"]["adapter_returned_mono_ms"]
+                .as_u64()
+                .is_some(),
+            "adapter_returned_mono_ms missing on error: {err:?}"
+        );
+        assert_eq!(
+            err.details["timing_ms"]["adapter_breakdown"]["deliver"],
+            json!(12),
+            "adapter_breakdown missing on error: {err:?}"
+        );
+
+        // b) batch failure records adapter_ms and adapter_returned_mono_ms
+        let batch_err = table
+            .act_batch(qracer_core::protocol::ActBatchParams {
+                session: prep.session.clone(),
+                actions: vec![qracer_core::batch::BatchAction {
+                    op: qracer_core::batch::BatchOp::Act(ActionOp::Press),
+                    element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                    at: None,
+                    value: None,
+                    scroll: None,
+                    input: None,
+                    ms: None,
+                }],
+                allow_foreground: false,
+                expect: None,
+                within_ms: None,
+                require_effect: false,
+                input: None,
+                no_fallback: false,
+                request_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            batch_err.details["timing_ms"]["adapter"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 15,
+            "batch adapter_ms lost on error: {batch_err:?}"
+        );
+        assert!(
+            batch_err.details["delivery"]["adapter_returned_mono_ms"]
+                .as_u64()
+                .is_some(),
+            "batch adapter_returned_mono_ms missing on error: {batch_err:?}"
+        );
+
+        // c) pre_fingerprint failure records pre_fingerprint_ms
+        let prep_pre = table.prepare(make_params("slow_fp_pre")).await.unwrap();
+        table
+            .snapshot(SnapshotParams {
+                session: prep_pre.session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        let pre_err = table
+            .act(ActParams {
+                element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                ..act_params(prep_pre.session.clone())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            pre_err.details["timing_ms"]["pre_fingerprint"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 15,
+            "pre_fingerprint_ms lost on error: {pre_err:?}"
+        );
+
+        // d) post_fingerprint failure records post_fingerprint_ms
+        let prep_post = table.prepare(make_params("slow_fp_post")).await.unwrap();
+        table
+            .snapshot(SnapshotParams {
+                session: prep_post.session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        let post_err = table
+            .act(ActParams {
+                element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                ..act_params(prep_post.session.clone())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            post_err.details["timing_ms"]["post_fingerprint"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 15,
+            "post_fingerprint_ms lost on error: {post_err:?}"
+        );
+
+        // e) finish_interrupted_action records timing_ms and completed_mono_ms
+        let handle = table.get(&prep.session).unwrap();
+        {
+            let mut session = handle.lock().await;
+            let mut fields = StepFields::default();
+            let mut delivery = delivery_record(None, &now());
+            session.begin_dispatch(Dispatch {
+                request: &json!({"op": "press"}),
+                ts_start: &now(),
+                step_started: Instant::now(),
+                timing: ActTiming::default(),
+                fields: &mut fields,
+                delivery: &mut delivery,
+                request_id: None,
+                expect: None,
+                op: json!("press"),
+                generation: 1,
+                dispatch_requested_at: &now(),
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.finish_interrupted_action();
+        }
+        let steps = qracer_core::evidence::read_steps(Path::new(&prep.evidence_dir)).unwrap();
+        let interrupted = steps.last().unwrap();
+        let int_detail = interrupted.detail.as_ref().unwrap();
+        assert!(
+            int_detail["timing_ms"]["total"].as_u64().unwrap_or(0) >= 15,
+            "interrupted action missing elapsed timing_ms: {int_detail:?}"
+        );
+        assert!(
+            int_detail["delivery"]["completed_mono_ms"]
+                .as_u64()
+                .is_some(),
+            "interrupted action missing completed_mono_ms: {int_detail:?}"
+        );
+        assert_eq!(
+            &int_detail["timing_ms"],
+            &interrupted.result.error.as_ref().unwrap().details["timing_ms"]
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_interval_error_normalizes_delivery_between_cli_and_evidence_without_leaking_unmasked_secret()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let secret = "UNMASKED-PROTECT-SECRET-9988";
+        let mut reg = AdapterRegistry::new();
+        reg.register_shared(
+            "secret_err",
+            Arc::new(ParityErrorAdapter {
+                fail_act_secret: Some(secret.into()),
+                ..Default::default()
+            }),
+        );
+        let table = SessionTable::new(reg, temp.path().to_owned());
+        let prep = table
+            .prepare(PrepareParams {
+                checks: None,
+                feature_map: None,
+                adapter: AdapterSpec {
+                    name: "secret_err".into(),
+                    kind: "secret_err".into(),
+                    config: json!({}),
+                },
+                target: json!("demo"),
+                feature_id: None,
+                scene_id: None,
+                evidence_dir: None,
+                wait_for_app_ms: None,
+                defaults: None,
+                link_session: None,
+                sandbox: None,
+                sandbox_up: None,
+            })
+            .await
+            .unwrap();
+        let session = prep.session.clone();
+        table
+            .snapshot(SnapshotParams {
+                session: session.clone(),
+                max_nodes: None,
+                depth: None,
+                diff: false,
+                scope: None,
+                scene: None,
+            })
+            .await
+            .unwrap();
+        table
+            .protect(
+                serde_json::from_value(json!({"session": session, "action": "start"})).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let err = table
+            .act(ActParams {
+                element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                op: ActionOp::SetValue,
+                value: Some(secret.into()),
+                ..act_params(session.clone())
+            })
+            .await
+            .unwrap_err();
+
+        let cli_err_json = serde_json::to_string(&err).unwrap();
+        assert!(
+            !cli_err_json.contains(secret),
+            "CLI error leaked unmasked secret: {cli_err_json}"
+        );
+        let steps_raw =
+            std::fs::read_to_string(Path::new(&prep.evidence_dir).join("steps.jsonl")).unwrap();
+        assert!(
+            !steps_raw.contains(secret),
+            "steps.jsonl leaked unmasked secret: {steps_raw}"
+        );
+
+        let steps = qracer_core::evidence::read_steps(Path::new(&prep.evidence_dir)).unwrap();
+        let step = steps.last().unwrap();
+        let step_err = step.result.error.as_ref().unwrap();
+        assert_eq!(
+            err.details["delivery"],
+            step.detail.as_ref().unwrap()["delivery"],
+            "CLI error.details.delivery != step.detail.delivery under protect"
+        );
+        assert_eq!(
+            err.details["delivery"], step_err.details["delivery"],
+            "CLI error.details.delivery != step.result.error.details.delivery under protect"
+        );
+        assert_eq!(
+            err.details["timing_ms"],
+            step.detail.as_ref().unwrap()["timing_ms"],
+            "CLI error.details.timing_ms != step.detail.timing_ms under protect"
+        );
+        assert_eq!(
+            err.details["timing_ms"], step_err.details["timing_ms"],
+            "CLI error.details.timing_ms != step.result.error.details.timing_ms under protect"
+        );
     }
 }

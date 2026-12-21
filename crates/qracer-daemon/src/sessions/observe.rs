@@ -25,6 +25,7 @@ impl SessionTable {
             "total": step_started.elapsed().as_millis() as u64,
             "adapter": adapter_ms,
         });
+        let result = result.map_err(|error| attach_error_timing(error, &timing_ms));
         session.record(
             "snapshot",
             request,
@@ -133,13 +134,13 @@ impl SessionTable {
             session.bundle.hold(privacy.reasons.iter().copied());
         }
         let step_started = Instant::now();
-        let (condition, _, mut step) = session.expect(&params.expect, within, "wait").await;
+        let (mut condition, _, mut step) = session.expect(&params.expect, within, "wait").await;
         let timing_ms = json!({
             "total": step_started.elapsed().as_millis() as u64,
             "observation": condition.settle.observation_ms.unwrap_or(condition.settle.elapsed_ms),
             "settle": condition.settle.elapsed_ms,
         });
-        step.detail.get_or_insert_with(|| json!({}))["timing_ms"] = timing_ms.clone();
+        step.detail = Some(attach_detail_timing(step.detail.take(), &timing_ms));
         if let Some(after) = params.after {
             step.request["after"] = json!(after);
             step.detail.get_or_insert_with(|| json!({}))["reobservation"] = json!({"after": after, "action_sent": false, "history_source": history_source, "status": if condition.is_met() { "late_condition_met" } else if condition.met == Some(false) { "condition_not_met" } else { "unverified" }});
@@ -147,6 +148,13 @@ impl SessionTable {
         if let Some(scene) = &params.scene {
             step.request["scene"] = json!(scene);
         }
+        let error = condition.error.take().map(|mut error| {
+            error = attach_error_timing(error, &timing_ms);
+            error.details["retry"] = json!("observe_only");
+            error.details["after"] = json!(params.after);
+            step.result = StepResult::failed(error.clone());
+            error
+        });
         if let Some((privacy, withheld)) = &inherited {
             qracer_core::privacy::inherit(&mut step, privacy, *withheld);
         }
@@ -157,9 +165,7 @@ impl SessionTable {
             .cloned();
         session.write(step);
         session.bundle.unhold();
-        if let Some(mut error) = condition.error {
-            error.details["retry"] = json!("observe_only");
-            error.details["after"] = json!(params.after);
+        if let Some(error) = error {
             return Err(error);
         }
         Ok(WaitReply {

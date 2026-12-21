@@ -37,15 +37,11 @@ impl SessionTable {
         }
         let generation = session.observation.generation();
         let timing_ms = json!({"total": step_started.elapsed().as_millis() as u64});
-        let detail = match result.as_ref().ok().map(|report| json!(report)) {
-            Some(mut value) => {
-                if let Some(map) = value.as_object_mut() {
-                    map.insert("timing_ms".into(), timing_ms.clone());
-                }
-                Some(value)
-            }
-            None => Some(json!({"timing_ms": timing_ms})),
-        };
+        let result = result.map_err(|error| attach_error_timing(error, &timing_ms));
+        let detail = Some(attach_detail_timing(
+            result.as_ref().ok().map(|report| json!(report)),
+            &timing_ms,
+        ));
         let step = session.step(
             "tab",
             request,

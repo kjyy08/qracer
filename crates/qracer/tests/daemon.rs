@@ -1683,3 +1683,211 @@ fn lifecycle_symlink_is_rejected_without_reading_or_changing_its_target() {
             .is_symlink()
     );
 }
+
+#[test]
+fn cli_json_and_steps_jsonl_match_across_normal_error_tab_batch_and_protected() {
+    let home = TestHome::new();
+    let prep = home.ok(&["prepare", "--adapter", "fake", "--target", "demo"]);
+    let session = prep["session"].as_str().unwrap().to_owned();
+    let evidence_dir = PathBuf::from(prep["evidence_dir"].as_str().unwrap());
+
+    // Normal snapshot, tab error (fake adapter has no tabs), act, batch, shot, resume
+    let snap = home.ok(&["snapshot", "--session", &session]);
+    let tab_err = home.fails(&["tab", "--session", &session], 1, "unsupported");
+    let button_ref = snap["root"]["children"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let act_ok = home.ok(&[
+        "act",
+        "--session",
+        &session,
+        "--ref",
+        &button_ref,
+        "--op",
+        "press",
+    ]);
+    let snap2 = home.ok(&["snapshot", "--session", &session]);
+    let textbox_ref = snap2["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "textbox")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let batch_json = json!([
+        {"op": "type-text", "ref": textbox_ref, "value": "hello-batch"},
+        {"op": "wait", "ms": 50}
+    ])
+    .to_string();
+    let batch_ok = home.ok(&["act", "--session", &session, "--actions", &batch_json]);
+    let act_err = home.fails(
+        &[
+            "act",
+            "--session",
+            &session,
+            "--ref",
+            &button_ref,
+            "--op",
+            "press",
+        ],
+        1,
+        "stale_ref",
+    );
+    let shot_ok = home.ok(&["shot", "--session", &session]);
+    let resume_ok = home.ok(&["resume", "--session", &session]);
+
+    // Protected interval: normal act + error act
+    home.ok(&["protect", "start", "--session", &session]);
+    let prot_snap = home.ok(&["snapshot", "--session", &session]);
+    let prot_textbox_ref = prot_snap["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "textbox")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prot_ok = home.ok(&[
+        "act",
+        "--session",
+        &session,
+        "--ref",
+        &prot_textbox_ref,
+        "--op",
+        "set-value",
+        "--value",
+        "TOP-SECRET-CLI-PARITY",
+    ]);
+    let prot_err = home.fails(
+        &[
+            "act",
+            "--session",
+            &session,
+            "--ref",
+            &button_ref,
+            "--op",
+            "set-value",
+            "--value",
+            "TOP-SECRET-CLI-PARITY-ERR",
+        ],
+        1,
+        "stale_ref",
+    );
+    home.ok(&["protect", "end", "--session", &session]);
+    let clean = home.ok(&["cleanup", "--session", &session]);
+
+    let recorded = steps(&evidence_dir);
+    let raw_steps = std::fs::read_to_string(evidence_dir.join("steps.jsonl")).unwrap();
+    assert!(!raw_steps.contains("TOP-SECRET-CLI-PARITY"));
+    assert!(!raw_steps.contains("TOP-SECRET-CLI-PARITY-ERR"));
+
+    // Compare CLI JSON replies directly with steps.jsonl entries:
+    let by_op = |op: &str, nth: usize| {
+        recorded
+            .iter()
+            .filter(|s| s["op"] == op)
+            .nth(nth)
+            .unwrap()
+            .clone()
+    };
+
+    assert_eq!(
+        prep["timing_ms"],
+        by_op("prepare", 0)["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        snap["timing_ms"],
+        by_op("snapshot", 0)["detail"]["timing_ms"]
+    );
+
+    // Tab error parity (Blocker #1)
+    let tab_err_step = by_op("tab", 0);
+    assert!(tab_err["details"]["timing_ms"]["total"].is_u64());
+    assert_eq!(
+        tab_err["details"]["timing_ms"],
+        tab_err_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        tab_err["details"]["timing_ms"],
+        tab_err_step["result"]["error"]["details"]["timing_ms"]
+    );
+
+    // Normal act + batch + error act parity
+    let act_ok_step = by_op("act", 0);
+    assert_eq!(
+        act_ok["detail"]["timing_ms"],
+        act_ok_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        act_ok["detail"]["delivery"],
+        act_ok_step["detail"]["delivery"]
+    );
+    assert_eq!(act_ok["verification"], act_ok_step["verification"]);
+
+    let batch_step = by_op("act", 1);
+    assert_eq!(
+        batch_ok["detail"]["timing_ms"],
+        batch_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        batch_ok["detail"]["delivery"],
+        batch_step["detail"]["delivery"]
+    );
+    assert_eq!(batch_ok["verification"], batch_step["verification"]);
+
+    let act_err_step = by_op("act", 2);
+    assert_eq!(
+        act_err["details"]["timing_ms"],
+        act_err_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        act_err["details"]["delivery"],
+        act_err_step["detail"]["delivery"]
+    );
+    assert_eq!(
+        act_err["details"],
+        act_err_step["result"]["error"]["details"]
+    );
+
+    assert_eq!(
+        shot_ok["timing_ms"],
+        by_op("shot", 0)["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        resume_ok["timing_ms"],
+        by_op("resume", 0)["detail"]["timing_ms"]
+    );
+
+    // Protected interval act & error parity (Important #5 + Blocker #1)
+    let prot_ok_step = by_op("act", 3);
+    assert_eq!(
+        prot_ok["detail"]["timing_ms"],
+        prot_ok_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        prot_ok["detail"]["delivery"],
+        prot_ok_step["detail"]["delivery"]
+    );
+    let prot_err_step = by_op("act", 4);
+    assert_eq!(
+        prot_err["details"]["timing_ms"],
+        prot_err_step["detail"]["timing_ms"]
+    );
+    assert_eq!(
+        prot_err["details"]["delivery"],
+        prot_err_step["detail"]["delivery"]
+    );
+    assert_eq!(
+        prot_err["details"],
+        prot_err_step["result"]["error"]["details"]
+    );
+
+    assert_eq!(
+        clean["sessions"][0]["timing_ms"],
+        by_op("cleanup", 0)["detail"]["timing_ms"]
+    );
+}

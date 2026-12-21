@@ -126,6 +126,7 @@ impl SessionTable {
             "total": step_started.elapsed().as_millis() as u64,
             "adapter": adapter_ms,
         });
+        let result = result.map_err(|error| attach_error_timing(error, &timing_ms));
         session.record(
             "cleanup",
             json!({"session": id}),

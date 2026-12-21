@@ -168,7 +168,37 @@ struct PendingAction {
     seq: u64,
     request: Value,
     ts_start: String,
+    started: Instant,
+    timing: act::ActTiming,
     fields: StepFields,
+}
+
+/// Inserts `timing_ms` into an object `detail`, wrapping non-object values
+/// so `steps.jsonl` always preserves the exact same `timing_ms` object as the
+/// CLI reply.
+pub(super) fn attach_detail_timing(detail: Option<Value>, timing_ms: &Value) -> Value {
+    match detail {
+        Some(Value::Object(mut map)) => {
+            map.insert("timing_ms".into(), timing_ms.clone());
+            Value::Object(map)
+        }
+        Some(Value::Null) | None => json!({"timing_ms": timing_ms}),
+        Some(other) => json!({"adapter_detail": other, "timing_ms": timing_ms}),
+    }
+}
+
+/// Inserts `timing_ms` into `error.details` (wrapping non-object details)
+/// before a step is recorded, guaranteeing CLI error replies and `steps.jsonl`
+/// contain identical `timing_ms`.
+pub(super) fn attach_error_timing(mut error: Error, timing_ms: &Value) -> Error {
+    if !error.details.is_object() {
+        error.details = match error.details {
+            Value::Null => json!({}),
+            other => json!({"adapter_details": other}),
+        };
+    }
+    error.details["timing_ms"] = timing_ms.clone();
+    error
 }
 
 impl Session {
@@ -297,6 +327,13 @@ impl Session {
         let mut fields = pending.fields.clone();
         let request = pending.request.clone();
         let ts_start = pending.ts_start.clone();
+        let timing_ms = pending.timing.to_value(
+            pending.started.elapsed().as_millis() as u64,
+            fields
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("adapter_timing_ms")),
+        );
         let delivery = fields.detail.as_ref().map(|detail| &detail["delivery"]);
         let dispatched = match delivery.and_then(|delivery| delivery["status"].as_str()) {
             Some("adapter_returned") => json!(true),
@@ -308,10 +345,24 @@ impl Session {
         } else {
             "adapter_dispatch_interrupted"
         };
-        let result: Result<()> = Err(Error::new(ErrorCode::Timeout, "action interrupted before its result was recorded")
-            .with_details(json!({"action_dispatched": dispatched, "phase": phase, "retry": "observe_only", "seq": pending.seq, "request_id": request["request_id"], "session": self.context.id})));
+        let result: Result<()> = Err(Error::new(
+            ErrorCode::Timeout,
+            "action interrupted before its result was recorded",
+        )
+        .with_details(json!({
+            "action_dispatched": dispatched,
+            "phase": phase,
+            "retry": "observe_only",
+            "seq": pending.seq,
+            "request_id": request["request_id"],
+            "session": self.context.id,
+            "timing_ms": timing_ms,
+        })));
         fields.verification = None;
-        fields.detail.get_or_insert_with(|| json!({}))["delivery"]["completed_at"] = json!(now());
+        let detail = fields.detail.get_or_insert_with(|| json!({}));
+        detail["delivery"]["completed_at"] = json!(now());
+        detail["delivery"]["completed_mono_ms"] = json!(qracer_core::adapter::monotonic_ms());
+        detail["timing_ms"] = timing_ms;
         self.record("act", request, ts_start, &result, fields);
         self.pending_action = None;
     }
