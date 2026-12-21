@@ -812,7 +812,7 @@ pub(super) fn input_route(
 /// enough to skip a redundant daemon-side post-action `compare_fingerprint`:
 /// requires non-stale observation, concrete non-empty `effect_basis` and
 /// `detail.effect_observation_basis`, and a comparable pre-action window
-/// fingerprint matching the observed `window_number` (when both are reported).
+/// object whose `window_number` is present and matches `detail.window_number`.
 fn reusable_adapter_effect(
     before: &Value,
     outcome: &qracer_core::adapter::ActOutcome,
@@ -832,17 +832,18 @@ fn reusable_adapter_effect(
     if !has_observation_basis {
         return None;
     }
-    let before_window = before.get("window")?;
+    let before_window = before.get("window").filter(|w| w.is_object())?;
     if before_window.get("comparable") == Some(&Value::Bool(false))
         || before_window.get("present") == Some(&Value::Bool(false))
     {
         return None;
     }
-    if let (Some(before_win), Some(after_win)) = (
-        before_window.get("window_number").and_then(Value::as_i64),
-        outcome.detail.get("window_number").and_then(Value::as_i64),
-    ) && before_win != after_win
-    {
+    let before_win = before_window.get("window_number").and_then(Value::as_i64)?;
+    let after_win = outcome
+        .detail
+        .get("window_number")
+        .and_then(Value::as_i64)?;
+    if before_win != after_win {
         return None;
     }
     Some((Effect::Changed, verification.effect_basis.clone()))
@@ -1929,5 +1930,239 @@ mod tests {
             err.details["timing_ms"], step_err.details["timing_ms"],
             "CLI error.details.timing_ms != step.result.error.details.timing_ms under protect"
         );
+    }
+
+    struct ProtectedBatchGuardAdapter {
+        secret: String,
+        partial: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for ProtectedBatchGuardAdapter {
+        fn describe(&self) -> AdapterInfo {
+            let mut info = FakeAdapter.describe();
+            info.capabilities.batch = Support::Supported;
+            info
+        }
+        async fn prepare(&self, req: PrepareRequest) -> Result<PrepareOutcome> {
+            FakeAdapter.prepare(req).await
+        }
+        async fn snapshot(&self, req: SnapshotRequest) -> Result<Snapshot> {
+            FakeAdapter.snapshot(req).await
+        }
+        async fn act(&self, req: ActRequest) -> Result<ActOutcome> {
+            FakeAdapter.act(req).await
+        }
+        async fn act_batch(
+            &self,
+            _req: qracer_core::batch::ActBatchRequest,
+        ) -> Result<qracer_core::batch::ActBatchOutcome> {
+            let mut details = json!({
+                "reason": "window_raised",
+                "action_dispatched": true,
+                "phase": "post_action_guard",
+                "retry": "observe_only",
+                "count": 2,
+                "dispatched_count": if self.partial { 1 } else { 2 },
+                "failed_index": if self.partial { 1 } else { 2 },
+                "batch_state": if self.partial { "partial" } else { "complete" },
+                "guard": {
+                    "window_raised": true,
+                    "input_watch": "mouse_and_keyboard",
+                    "input_watch_covers_op": true,
+                    "window_order": {
+                        "overtaken_frontmost_windows": [300],
+                        "raised_target_windows": [700]
+                    }
+                },
+            });
+            if self.partial {
+                details["prior_error"] = json!({
+                    "code": "adapter_failed",
+                    "reason": "element_gone",
+                    "phase": "partial_action",
+                });
+                details["detail"] = json!({
+                    "guard": details["guard"].clone(),
+                    "partial_detail": {
+                        "cleared_by": "end_then_select_to_start",
+                        "verified": false,
+                        "value_after": self.secret,
+                        "set_focus_guard": {"window_raised": true}
+                    }
+                });
+            } else {
+                details["detail"] = json!({
+                    "guard": details["guard"].clone(),
+                    "stale": true,
+                    "steps": [
+                        {"index": 0, "op": "type-text", "status": "dispatched", "started_ms": 0, "ended_ms": 5}
+                    ],
+                    "raw_secret": self.secret,
+                });
+            }
+            Err(
+                Error::adapter_failed(format!("window raised with {}", self.secret))
+                    .with_details(details),
+            )
+        }
+        async fn screenshot(&self, req: ShotRequest) -> Result<Shot> {
+            FakeAdapter.screenshot(req).await
+        }
+        async fn cleanup(&self, req: CleanupRequest) -> Result<CleanupOutcome> {
+            FakeAdapter.cleanup(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_and_sensitive_batch_post_action_guard_preserves_detail_without_secret_leak()
+    {
+        let secret = "BATCH-GUARD-TOP-SECRET-7788";
+        for partial in [false, true] {
+            for explicit_protect in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let mut reg = AdapterRegistry::new();
+                reg.register_shared(
+                    "batch_guard",
+                    Arc::new(ProtectedBatchGuardAdapter {
+                        secret: secret.into(),
+                        partial,
+                    }),
+                );
+                let table = SessionTable::new(reg, temp.path().to_owned());
+                let target = if explicit_protect {
+                    json!("demo")
+                } else {
+                    json!({"app": "secure", "secure_title": true})
+                };
+                let prep = table
+                    .prepare(PrepareParams {
+                        checks: None,
+                        feature_map: None,
+                        adapter: AdapterSpec {
+                            name: "batch_guard".into(),
+                            kind: "batch_guard".into(),
+                            config: json!({}),
+                        },
+                        target,
+                        feature_id: None,
+                        scene_id: None,
+                        evidence_dir: None,
+                        wait_for_app_ms: None,
+                        defaults: None,
+                        link_session: None,
+                        sandbox: None,
+                        sandbox_up: None,
+                    })
+                    .await
+                    .unwrap();
+                let session = prep.session.clone();
+                table
+                    .snapshot(SnapshotParams {
+                        session: session.clone(),
+                        max_nodes: None,
+                        depth: None,
+                        diff: false,
+                        scope: None,
+                        scene: None,
+                    })
+                    .await
+                    .unwrap();
+                table
+                    .act(ActParams {
+                        element_ref: Some(format!("@1:e{BUTTON_NEW}")),
+                        op: ActionOp::Press,
+                        ..act_params(session.clone())
+                    })
+                    .await
+                    .unwrap();
+                let snap = table
+                    .snapshot(SnapshotParams {
+                        session: session.clone(),
+                        max_nodes: None,
+                        depth: None,
+                        diff: false,
+                        scope: None,
+                        scene: None,
+                    })
+                    .await
+                    .unwrap();
+                if explicit_protect {
+                    table
+                        .protect(
+                            serde_json::from_value(json!({"session": session, "action": "start"}))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                let err = table
+                    .act_batch(qracer_core::protocol::ActBatchParams {
+                        session: session.clone(),
+                        actions: vec![
+                            qracer_core::batch::BatchAction {
+                                op: qracer_core::batch::BatchOp::Act(ActionOp::TypeText),
+                                element_ref: Some(format!("@{}:e{TEXTBOX_TITLE}", snap.generation)),
+                                at: None,
+                                value: Some(secret.into()),
+                                scroll: None,
+                                input: None,
+                                ms: None,
+                            },
+                            qracer_core::batch::BatchAction {
+                                op: qracer_core::batch::BatchOp::Wait,
+                                element_ref: None,
+                                at: None,
+                                value: None,
+                                scroll: None,
+                                input: None,
+                                ms: Some(50),
+                            },
+                        ],
+                        allow_foreground: false,
+                        expect: None,
+                        within_ms: None,
+                        require_effect: false,
+                        input: None,
+                        no_fallback: false,
+                        request_id: None,
+                    })
+                    .await
+                    .unwrap_err();
+
+                let cli_json = serde_json::to_string(&err).unwrap();
+                assert!(!cli_json.contains(secret), "CLI leaked secret: {cli_json}");
+                let raw_steps =
+                    std::fs::read_to_string(Path::new(&prep.evidence_dir).join("steps.jsonl"))
+                        .unwrap();
+                assert!(
+                    !raw_steps.contains(secret),
+                    "steps.jsonl leaked secret: {raw_steps}"
+                );
+
+                let steps =
+                    qracer_core::evidence::read_steps(Path::new(&prep.evidence_dir)).unwrap();
+                let step = steps.last().unwrap();
+                let step_err = step.result.error.as_ref().unwrap();
+                assert_eq!(err.details["detail"]["guard"]["window_raised"], true);
+                assert_eq!(err.details["detail"], step_err.details["detail"]);
+                if partial {
+                    assert_eq!(
+                        err.details["detail"]["partial_detail"]["cleared_by"],
+                        "end_then_select_to_start"
+                    );
+                    assert_eq!(
+                        err.details["detail"]["partial_detail"]["set_focus_guard"]["window_raised"],
+                        true
+                    );
+                    assert_eq!(err.details["prior_error"]["code"], "adapter_failed");
+                    assert_eq!(err.details["prior_error"]["reason"], "element_gone");
+                } else {
+                    assert_eq!(err.details["detail"]["stale"], true);
+                    assert_eq!(err.details["detail"]["steps"][0]["op"], "type-text");
+                }
+            }
+        }
     }
 }

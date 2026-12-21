@@ -152,6 +152,7 @@ impl Adapter for DeduplicatingAdapter {
             outcome.verification = Some(verification);
             outcome.detail["effect_observation_basis"] = json!("accessibility_window_changed");
             outcome.detail["effect_latency_ms"] = json!(12);
+            outcome.detail["window_number"] = json!(7);
         }
         Ok(outcome)
     }
@@ -161,9 +162,11 @@ impl Adapter for DeduplicatingAdapter {
     async fn cleanup(&self, req: CleanupRequest) -> Result<CleanupOutcome> {
         FakeAdapter.cleanup(req).await
     }
-    async fn fingerprint(&self, req: FingerprintRequest) -> Result<Option<Value>> {
+    async fn fingerprint(&self, _req: FingerprintRequest) -> Result<Option<Value>> {
         self.fingerprint_calls.fetch_add(1, Ordering::SeqCst);
-        FakeAdapter.fingerprint(req).await
+        Ok(Some(json!({
+            "window": {"digest": "before", "comparable": true, "window_number": 7}
+        })))
     }
 }
 
@@ -429,6 +432,54 @@ async fn adapter_effect_reuse_requires_comparable_same_window_and_concrete_basis
             Some(42),
             2usize,
             true,
+        ),
+        (
+            "null_before_window_runs_post_fp",
+            json!({"window": null}),
+            false,
+            false,
+            Some(Effect::Changed),
+            vec!["fingerprint:window".to_owned()],
+            Some("accessibility_window_changed".to_owned()),
+            Some(42),
+            2usize,
+            false,
+        ),
+        (
+            "missing_before_window_number_runs_post_fp",
+            json!({"window": {"digest": "a", "comparable": true}}),
+            false,
+            false,
+            Some(Effect::Changed),
+            vec!["fingerprint:window".to_owned()],
+            Some("accessibility_window_changed".to_owned()),
+            Some(42),
+            2usize,
+            false,
+        ),
+        (
+            "missing_after_window_number_runs_post_fp",
+            json!({"window": {"digest": "a", "comparable": true, "window_number": 42}}),
+            false,
+            false,
+            Some(Effect::Changed),
+            vec!["fingerprint:window".to_owned()],
+            Some("accessibility_window_changed".to_owned()),
+            None,
+            2usize,
+            false,
+        ),
+        (
+            "missing_both_window_numbers_runs_post_fp",
+            json!({"window": {"digest": "a", "comparable": true}}),
+            false,
+            false,
+            Some(Effect::Changed),
+            vec!["fingerprint:window".to_owned()],
+            Some("accessibility_window_changed".to_owned()),
+            None,
+            2usize,
+            false,
         ),
     ];
 

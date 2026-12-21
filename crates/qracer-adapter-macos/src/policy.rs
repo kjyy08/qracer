@@ -393,9 +393,9 @@ impl Disturbance {
                     }
                     guard_error.details["batch_state"] = json!("partial");
                     guard_error.details["prior_error"] = json!({
+                        "code": prior.code,
                         "reason": prior.details["reason"],
                         "phase": prior.details["phase"],
-                        "message": prior.message,
                     });
                 } else {
                     guard_error.details["batch_state"] = json!("complete");
@@ -1359,17 +1359,24 @@ mod tests {
         );
 
         // 2. Partial items dispatched, mid-batch error -> post-action guard fails
-        let prior = Error::adapter_failed("mid-batch failed").with_details(json!({
-            "reason": "element_gone",
-            "count": 3,
-            "dispatched_count": 1,
-            "failed_index": 1,
-            "steps": [{"index": 0, "op": "click", "status": "dispatched"}],
-            "action_dispatched": true,
-            "phase": "partial_action",
-            "retry": "observe_only",
-            "detail": {"value_after": secret},
-        }));
+        let msg_secret = "PRIOR-MSG-SECRET-4321";
+        let prior = Error::adapter_failed(format!("mid-batch failed while typing {msg_secret}"))
+            .with_details(json!({
+                "reason": "element_gone",
+                "count": 3,
+                "dispatched_count": 1,
+                "failed_index": 1,
+                "steps": [{"index": 0, "op": "click", "status": "dispatched"}],
+                "action_dispatched": true,
+                "phase": "partial_action",
+                "retry": "observe_only",
+                "detail": {
+                    "cleared_by": "end_then_select_to_start",
+                    "verified": false,
+                    "value_after": secret,
+                    "set_focus_guard": {"window_raised": true, "raised_target_windows": [700]},
+                },
+            }));
         let partial_err = d
             .check_after_batch_dispatch(
                 ActionOp::Click,
@@ -1382,16 +1389,91 @@ mod tests {
         assert_eq!(partial_err.details["count"], 3);
         assert_eq!(partial_err.details["dispatched_count"], 1);
         assert_eq!(partial_err.details["failed_index"], 1);
+        assert_eq!(partial_err.details["prior_error"]["code"], "adapter_failed");
         assert_eq!(partial_err.details["prior_error"]["reason"], "element_gone");
         assert_eq!(
             partial_err.details["prior_error"]["phase"],
             "partial_action"
         );
         assert!(
-            !serde_json::to_string(&partial_err)
-                .unwrap()
-                .contains(secret)
+            partial_err.details["prior_error"].get("message").is_none(),
+            "prior_error must not copy raw error message: {:?}",
+            partial_err.details["prior_error"]
         );
+        let serialized_partial = serde_json::to_string(&partial_err).unwrap();
+        assert!(!serialized_partial.contains(secret));
+        assert!(!serialized_partial.contains(msg_secret));
+
+        // 3. Under both Explicit (protect) and SensitiveTarget privacy filtering,
+        // complete and partial batch post-action guard errors keep safe detail facts
+        // and leak 0% of secret text.
+        let action_req = json!({
+            "actions": [
+                {"op": "click", "ref": "@1:e1"},
+                {"op": "type-text", "ref": "@1:e2", "value": secret},
+            ]
+        });
+        for reason in [
+            qracer_core::privacy::Reason::Explicit,
+            qracer_core::privacy::Reason::SensitiveTarget,
+        ] {
+            let privacy = qracer_core::privacy::StepPrivacy::of(reason);
+
+            let mut complete = d
+                .check_after_batch_dispatch(
+                    ActionOp::Click,
+                    json!({
+                        "guard": d.evidence,
+                        "stale": true,
+                        "steps": [{"index": 0, "op": "click", "status": "dispatched", "started_ms": 0, "ended_ms": 4}],
+                        "typed": {"value": secret},
+                    }),
+                    None,
+                )
+                .unwrap_err();
+            qracer_core::privacy::withhold_from_action_error(&action_req, &privacy, &mut complete);
+            assert_eq!(
+                complete.details["detail"]["guard"]["window_raised"], true,
+                "complete detail.guard dropped under {reason:?}: {complete:?}"
+            );
+            assert_eq!(
+                complete.details["detail"]["stale"], true,
+                "complete detail.stale dropped under {reason:?}: {complete:?}"
+            );
+            assert_eq!(
+                complete.details["detail"]["steps"][0]["op"], "click",
+                "complete detail.steps dropped under {reason:?}: {complete:?}"
+            );
+            assert!(!serde_json::to_string(&complete).unwrap().contains(secret));
+
+            let mut partial = partial_err.clone();
+            qracer_core::privacy::withhold_from_action_error(&action_req, &privacy, &mut partial);
+            assert_eq!(
+                partial.details["detail"]["guard"]["window_raised"], true,
+                "partial detail.guard dropped under {reason:?}: {partial:?}"
+            );
+            assert_eq!(
+                partial.details["detail"]["partial_detail"]["cleared_by"],
+                "end_then_select_to_start",
+                "partial detail.partial_detail dropped under {reason:?}: {partial:?}"
+            );
+            assert_eq!(
+                partial.details["detail"]["partial_detail"]["set_focus_guard"]["window_raised"],
+                true,
+                "partial detail.partial_detail.set_focus_guard dropped under {reason:?}: {partial:?}"
+            );
+            assert_eq!(
+                partial.details["prior_error"]["code"], "adapter_failed",
+                "prior_error.code dropped under {reason:?}: {partial:?}"
+            );
+            assert_eq!(
+                partial.details["prior_error"]["reason"], "element_gone",
+                "prior_error.reason dropped under {reason:?}: {partial:?}"
+            );
+            let partial_json = serde_json::to_string(&partial).unwrap();
+            assert!(!partial_json.contains(secret));
+            assert!(!partial_json.contains(msg_secret));
+        }
     }
 
     #[test]
