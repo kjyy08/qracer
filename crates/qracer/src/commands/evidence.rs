@@ -42,10 +42,18 @@ fn render(stats: &EvidenceStats) -> String {
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "bundles: {}  steps: {}  acts: {}  effective_act_tps: {:.2}  wall_span_tps: {:.2}",
+        "bundles: {}  steps: {}  unmeasured_steps: {}  parse_error_lines: {}  skipped_bundles: {}",
         stats.bundles,
         stats.steps_total,
+        stats.unmeasured_steps,
+        stats.parse_error_lines,
+        stats.skipped_bundles,
+    );
+    let _ = writeln!(
+        text,
+        "acts: {} (measured: {})  effective_act_tps: {:.2}  wall_span_tps: {:.2}",
         stats.tps.act_count,
+        stats.tps.measured_act_count,
         stats.tps.effective_act_tps,
         stats.tps.wall_span_tps,
     );
@@ -95,18 +103,26 @@ fn render(stats: &EvidenceStats) -> String {
         .safety
         .non_interference_rate
         .map_or_else(|| "n/a".to_owned(), |r| format!("{:.2}%", r * 100.0));
+    let partial_obs = stats
+        .safety
+        .partial_observation_rate
+        .map_or_else(|| "n/a".to_owned(), |r| format!("{:.2}%", r * 100.0));
     let _ = writeln!(
         text,
-        "safety: non_interference={} (checked={}, focus_disturbed={}, window_raised={}, pointer_disturbed={}, global_input_leaked={}) system_capture_indicators={} manifests_verified={}/{}",
+        "safety: non_interference={} (checked={}, partially_observed={} [{}], focus_disturbed={}, window_raised={}, pointer_disturbed={}, global_input_leaked={}) system_capture_indicators={} bundle_integrity={}/{} (failed={}, missing_artifacts={})",
         non_int,
         stats.safety.guard_checked_acts,
+        stats.safety.partially_observed_acts,
+        partial_obs,
         stats.safety.focus_disturbed,
         stats.safety.window_raised,
         stats.safety.pointer_disturbed,
         stats.safety.global_input_leaked,
         stats.safety.system_capture_indicator_count,
-        stats.safety.consistency.manifest_verified_bundles,
-        stats.safety.consistency.manifest_present_bundles,
+        stats.safety.bundle_integrity.manifest_verified_bundles,
+        stats.safety.bundle_integrity.manifest_present_bundles,
+        stats.safety.bundle_integrity.manifest_failed_bundles,
+        stats.safety.bundle_integrity.missing_artifacts_total,
     );
     text
 }

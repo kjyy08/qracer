@@ -1183,133 +1183,147 @@ impl WebAdapter {
         Ok(())
     }
 
-    async fn shoot(&self, live: &mut Live, req: &ShotRequest) -> Result<Shot> {
+    async fn shoot(
+        &self,
+        live: &mut Live,
+        req: &ShotRequest,
+        stage: &std::sync::atomic::AtomicU8,
+    ) -> Result<Shot> {
         let page = live.page.clone();
         let mut clip = None;
         let mut region = None;
-        let mut stage = "element_resolve";
-        let outcome = async {
-            if let Some(element) = req.element {
-                let generation = live_generation(live, element)?;
-                let (_, backend, object_id) = self.resolve(live, generation, element).await?;
-                let checked = self
-                    .run_on_element(&page, &object_id, element, "shot", None)
-                    .await;
-                self.release(&page).await;
-                checked?;
-                let (x, y, width, height) = self.quad(&page, backend, element).await?;
-                if width < 1.0 || height < 1.0 {
-                    return Err(Error::adapter_failed(format!("e{element} has no area"))
-                        .with_details(json!({"reason": "zero_size"})));
-                }
-                stage = "layout_metrics";
-                let metrics = call(
-                    &page,
-                    self.config.timeout(),
-                    "Page.getLayoutMetrics",
-                    json!({}),
-                )
-                .await?;
-                let viewport = &metrics["cssLayoutViewport"];
-                region = Some(Bounds {
-                    x,
-                    y,
-                    w: width,
-                    h: height,
-                });
-                clip = Some(json!({
-                    "x": x + viewport["pageX"].as_f64().unwrap_or(0.0),
-                    "y": y + viewport["pageY"].as_f64().unwrap_or(0.0),
-                    "width": width,
-                    "height": height,
-                    "scale": 1,
-                }));
+        stage.store(
+            ShotStage::ElementResolve as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Some(element) = req.element {
+            let generation = live_generation(live, element)?;
+            let (_, backend, object_id) = self.resolve(live, generation, element).await?;
+            let checked = self
+                .run_on_element(&page, &object_id, element, "shot", None)
+                .await;
+            self.release(&page).await;
+            checked?;
+            let (x, y, width, height) = self.quad(&page, backend, element).await?;
+            if width < 1.0 || height < 1.0 {
+                return Err(Error::adapter_failed(format!("e{element} has no area"))
+                    .with_details(json!({"reason": "zero_size"})));
             }
-            stage = "capture_screenshot";
-            let params = shot_capture_params(clip);
-            let captured = call(
+            stage.store(
+                ShotStage::LayoutMetrics as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let metrics = call(
                 &page,
                 self.config.timeout(),
-                "Page.captureScreenshot",
-                params,
+                "Page.getLayoutMetrics",
+                json!({}),
             )
             .await?;
-            let data = captured["data"].as_str().unwrap_or_default();
-            let bytes = decode_base64(data)?;
-            let (width, height) = png::dimensions(&bytes)?;
-            std::fs::write(&req.dest, &bytes).map_err(|e| {
-                Error::adapter_failed(format!("cannot write {}: {e}", req.dest.display()))
-            })?;
-            tracing::debug!(width, height, "screenshot");
-            stage = "viewport_metrics";
-            let window = self.viewport(&page).await?;
-            stage = "device_pixel_ratio";
-            let ratio = call(
-                &page,
-                self.config.timeout(),
-                "Runtime.evaluate",
-                json!({"expression": "window.devicePixelRatio", "returnByValue": true}),
-            )
-            .await?;
-            let scale = ratio["result"]["value"]
-                .as_f64()
-                .filter(|r| *r > 0.0)
-                .or_else(|| {
-                    let across = region.map_or(window.w, |r| r.w);
-                    (across > 0.0).then(|| f64::from(width) / across)
-                });
-            Ok(Shot {
-                capture: Some(qracer_core::adapter::CaptureInfo {
-                    target_id: None,
-                    process_id: None,
-                    source: "cdp".into(),
-                    system_recording_indicator: false,
-                    coordinate_space: "viewport".into(),
-                    notice: None,
-                }),
-                path: req.dest.clone(),
-                scale,
-                window: Some(window),
-                window_id: None,
-                region,
-                annotated: None,
-            })
+            let viewport = &metrics["cssLayoutViewport"];
+            region = Some(Bounds {
+                x,
+                y,
+                w: width,
+                h: height,
+            });
+            clip = Some(json!({
+                "x": x + viewport["pageX"].as_f64().unwrap_or(0.0),
+                "y": y + viewport["pageY"].as_f64().unwrap_or(0.0),
+                "width": width,
+                "height": height,
+                "scale": 1,
+            }));
         }
-        .await;
-        match outcome {
-            Ok(shot) => Ok(shot),
-            Err(error) if error.code == ErrorCode::Timeout => {
-                Err(self.diagnose_shot_timeout(&page, error, stage).await)
-            }
-            Err(error) => Err(error),
-        }
+        stage.store(
+            ShotStage::CaptureScreenshot as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let params = shot_capture_params(clip);
+        let captured = call(
+            &page,
+            self.config.timeout(),
+            "Page.captureScreenshot",
+            params,
+        )
+        .await?;
+        let data = captured["data"].as_str().unwrap_or_default();
+        let bytes = decode_base64(data)?;
+        let (width, height) = png::dimensions(&bytes)?;
+        std::fs::write(&req.dest, &bytes).map_err(|e| {
+            Error::adapter_failed(format!("cannot write {}: {e}", req.dest.display()))
+        })?;
+        tracing::debug!(width, height, "screenshot");
+        stage.store(
+            ShotStage::ViewportMetrics as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let window = self.viewport(&page).await?;
+        stage.store(
+            ShotStage::DevicePixelRatio as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let ratio = call(
+            &page,
+            self.config.timeout(),
+            "Runtime.evaluate",
+            json!({"expression": "window.devicePixelRatio", "returnByValue": true}),
+        )
+        .await?;
+        let scale = ratio["result"]["value"]
+            .as_f64()
+            .filter(|r| *r > 0.0)
+            .or_else(|| {
+                let across = region.map_or(window.w, |r| r.w);
+                (across > 0.0).then(|| f64::from(width) / across)
+            });
+        Ok(Shot {
+            capture: Some(qracer_core::adapter::CaptureInfo {
+                target_id: None,
+                process_id: None,
+                source: "cdp".into(),
+                system_recording_indicator: false,
+                coordinate_space: "viewport".into(),
+                notice: None,
+            }),
+            path: req.dest.clone(),
+            scale,
+            window: Some(window),
+            window_id: None,
+            region,
+            annotated: None,
+        })
     }
 
     async fn diagnose_shot_timeout(&self, page: &Page, error: Error, cdp_stage: &str) -> Error {
-        let probe_limit = std::time::Duration::from_millis(500);
-        let ready_state = call(
-            page,
-            probe_limit,
-            "Runtime.evaluate",
-            json!({"expression": "document.readyState", "returnByValue": true}),
+        let budget = std::time::Duration::from_millis(500);
+        let (ready_state, visibility_state, url) = run_timeout_probes(
+            budget,
+            async {
+                call(
+                    page,
+                    budget,
+                    "Runtime.evaluate",
+                    json!({"expression": "document.readyState", "returnByValue": true}),
+                )
+                .await
+                .ok()
+                .and_then(|v| v["result"]["value"].as_str().map(str::to_owned))
+            },
+            async {
+                call(
+                    page,
+                    budget,
+                    "Runtime.evaluate",
+                    json!({"expression": "document.visibilityState", "returnByValue": true}),
+                )
+                .await
+                .ok()
+                .and_then(|v| v["result"]["value"].as_str().map(str::to_owned))
+            },
+            async { page.url().await.ok().flatten() },
         )
-        .await
-        .ok()
-        .and_then(|v| v["result"]["value"].as_str().map(str::to_owned));
-        let visibility_state = call(
-            page,
-            probe_limit,
-            "Runtime.evaluate",
-            json!({"expression": "document.visibilityState", "returnByValue": true}),
-        )
-        .await
-        .ok()
-        .and_then(|v| v["result"]["value"].as_str().map(str::to_owned));
-        let url = tokio::time::timeout(probe_limit, page.url())
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .flatten();
+        .await;
         enrich_shot_timeout_error(
             error,
             ready_state,
@@ -1319,6 +1333,78 @@ impl WebAdapter {
             cdp_stage,
         )
     }
+}
+
+/// Active CDP sub-stage of [`WebAdapter::screenshot`], stored in an atomic so
+/// an outer deadline timeout preserves the exact stalled internal stage instead
+/// of overwriting it with a generic label.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShotStage {
+    ReadyTab = 0,
+    ElementResolve = 1,
+    LayoutMetrics = 2,
+    CaptureScreenshot = 3,
+    ViewportMetrics = 4,
+    DevicePixelRatio = 5,
+}
+
+impl ShotStage {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::ReadyTab,
+            1 => Self::ElementResolve,
+            2 => Self::LayoutMetrics,
+            3 => Self::CaptureScreenshot,
+            4 => Self::ViewportMetrics,
+            5 => Self::DevicePixelRatio,
+            _ => Self::CaptureScreenshot,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyTab => "ready_tab",
+            Self::ElementResolve => "element_resolve",
+            Self::LayoutMetrics => "layout_metrics",
+            Self::CaptureScreenshot => "capture_screenshot",
+            Self::ViewportMetrics => "viewport_metrics",
+            Self::DevicePixelRatio => "device_pixel_ratio",
+        }
+    }
+}
+
+async fn run_with_stage_timeout<T>(
+    limit: std::time::Duration,
+    what: &str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, work).await {
+        Ok(result) => result,
+        Err(_) => Err(cdp::timeout(what, limit)),
+    }
+}
+
+/// Runs the three screenshot timeout diagnostic probes concurrently under a
+/// single shared time budget so total diagnostic overhead never exceeds
+/// `budget` even when all probes hang.
+async fn run_timeout_probes<F1, F2, F3>(
+    budget: std::time::Duration,
+    ready: F1,
+    visibility: F2,
+    url: F3,
+) -> (Option<String>, Option<String>, Option<String>)
+where
+    F1: std::future::Future<Output = Option<String>>,
+    F2: std::future::Future<Output = Option<String>>,
+    F3: std::future::Future<Output = Option<String>>,
+{
+    let (r, v, u) = tokio::join!(
+        tokio::time::timeout(budget, ready),
+        tokio::time::timeout(budget, visibility),
+        tokio::time::timeout(budget, url),
+    );
+    (r.ok().flatten(), v.ok().flatten(), u.ok().flatten())
 }
 
 fn shot_capture_params(clip: Option<Value>) -> Value {
@@ -1767,23 +1853,27 @@ impl Adapter for WebAdapter {
         let mut slot = self.live.lock().await;
         let live = slot.as_mut().ok_or_else(not_prepared)?;
         let page = live.page.clone();
+        let stage = std::sync::atomic::AtomicU8::new(ShotStage::ReadyTab as u8);
         if let Err(error) = self.ready_tab(live, true).await {
             return Err(if error.code == ErrorCode::Timeout {
-                self.diagnose_shot_timeout(&page, error, "ready_tab").await
+                self.diagnose_shot_timeout(&page, error, ShotStage::ReadyTab.as_str())
+                    .await
             } else {
                 error
             });
         }
-        match self.limited("the screenshot", self.shoot(live, &req)).await {
+        match run_with_stage_timeout(
+            self.config.timeout(),
+            "the screenshot",
+            self.shoot(live, &req, &stage),
+        )
+        .await
+        {
             Ok(shot) => Ok(shot),
             Err(error) if error.code == ErrorCode::Timeout => {
-                if error.details.get("cdp_stage").is_some() {
-                    Err(error)
-                } else {
-                    Err(self
-                        .diagnose_shot_timeout(&page, error, "screenshot_total")
-                        .await)
-                }
+                let stalled =
+                    ShotStage::from_u8(stage.load(std::sync::atomic::Ordering::Relaxed)).as_str();
+                Err(self.diagnose_shot_timeout(&page, error, stalled).await)
             }
             Err(error) => Err(error),
         }
@@ -2041,6 +2131,74 @@ mod tests {
         assert_eq!(enriched.details["mode"], "launch");
         assert_eq!(enriched.details["cdp_stage"], "capture_screenshot");
         assert!(!serde_json::to_string(&enriched).unwrap().contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn outer_screenshot_timeout_preserves_inner_stage_and_diagnostic_probes_share_single_budget()
+     {
+        // 1. Outer timeout preserves inner stage (never overwritten to "screenshot_total").
+        let stage =
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(ShotStage::ReadyTab as u8));
+        let stage_inner = std::sync::Arc::clone(&stage);
+        let result: Result<()> = run_with_stage_timeout(
+            std::time::Duration::from_millis(25),
+            "the screenshot",
+            async move {
+                stage_inner.store(
+                    ShotStage::CaptureScreenshot as u8,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(())
+            },
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(
+            ShotStage::from_u8(stage.load(std::sync::atomic::Ordering::Relaxed)).as_str(),
+            "capture_screenshot"
+        );
+
+        // 2. Three hanging diagnostic probes share one total budget (50ms), not 3x50ms.
+        let started = std::time::Instant::now();
+        let (ready, vis, url) = run_timeout_probes(
+            std::time::Duration::from_millis(60),
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Some("complete".to_owned())
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Some("visible".to_owned())
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Some("https://example.com".to_owned())
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(ready.is_none() && vis.is_none() && url.is_none());
+        assert!(
+            elapsed < std::time::Duration::from_millis(140),
+            "three probes exceeded single budget: {elapsed:?}"
+        );
+
+        // 3. Fast probes return values while one hanging probe times out within the same single budget.
+        let (ready, vis, url) = run_timeout_probes(
+            std::time::Duration::from_millis(60),
+            async { Some("complete".to_owned()) },
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Some("visible".to_owned())
+            },
+            async { Some("https://example.com/ok".to_owned()) },
+        )
+        .await;
+        assert_eq!(ready.as_deref(), Some("complete"));
+        assert!(vis.is_none());
+        assert_eq!(url.as_deref(), Some("https://example.com/ok"));
     }
 
     #[tokio::test]

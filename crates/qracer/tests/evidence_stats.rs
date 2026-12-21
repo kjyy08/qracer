@@ -165,3 +165,108 @@ fn evidence_stats_aggregates_latency_verdicts_safety_and_consistency() {
     assert_eq!(data["safety"]["system_capture_indicator_count"], 1);
     assert!(data["tps"]["effective_act_tps"].as_f64().unwrap() > 0.0);
 }
+
+#[test]
+fn evidence_stats_separates_malformed_rows_unmeasured_times_partial_watch_and_checks_exact_tps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    // Bundle 1: 1 malformed JSON line + 1 unmeasured act + 2 measured acts (100ms, 300ms) + 1 partially observed act (input_watch_covers_op: false)
+    let b1 = root.join("01JSTATS000000000000000010");
+    std::fs::create_dir_all(&b1).unwrap();
+    let lines = [
+        "{not valid json".to_owned(),
+        json!({
+            "seq": 1,
+            "ts_start": "2026-12-21T10:00:00.000Z",
+            "ts_end": "2026-12-21T10:00:00.100Z",
+            "session": "01JSTATS000000000000000010",
+            "target": {"adapter": "macos", "identity": "com.example.App"},
+            "op": "act",
+            "request": {"op": "press"},
+            "result": {"returned": true},
+            "detail": {
+                "timing_ms": {"total": 100},
+                "guard": {"window_raised": false, "input_watch_covers_op": true}
+            }
+        })
+        .to_string(),
+        json!({
+            "seq": 2,
+            "ts_start": "2026-12-21T10:00:00.200Z",
+            "ts_end": "2026-12-21T10:00:00.500Z",
+            "session": "01JSTATS000000000000000010",
+            "target": {"adapter": "macos", "identity": "com.example.App"},
+            "op": "act",
+            "request": {"op": "type-text"},
+            "result": {"returned": true},
+            "detail": {
+                "timing_ms": {"total": 300},
+                "guard": {"window_raised": false, "input_watch_covers_op": false}
+            }
+        })
+        .to_string(),
+        // Unmeasured step: bad timestamps and no timing_ms -> must NOT be counted as 0ms!
+        json!({
+            "seq": 3,
+            "ts_start": "not-a-timestamp",
+            "ts_end": "also-bad",
+            "session": "01JSTATS000000000000000010",
+            "target": {"adapter": "macos", "identity": "com.example.App"},
+            "op": "act",
+            "request": {"op": "click"},
+            "result": {"returned": true}
+        })
+        .to_string(),
+    ];
+    std::fs::write(b1.join("steps.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+
+    // JSON check
+    let output = Command::cargo_bin("qracer")
+        .unwrap()
+        .args(["evidence", "stats", root.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data = &envelope["data"];
+
+    // Malformed row did NOT discard valid rows in the same bundle:
+    assert_eq!(data["bundles"], 1);
+    assert_eq!(data["steps_total"], 3);
+    assert_eq!(data["parse_error_lines"], 1);
+    assert_eq!(data["skipped_bundles"], 0);
+    // Unmeasured step excluded from latency samples (min_ms is 100, NOT 0!):
+    assert_eq!(data["unmeasured_steps"], 1);
+    assert_eq!(data["by_surface"]["macos"]["count"], 2);
+    assert_eq!(data["by_surface"]["macos"]["min_ms"], 100);
+    assert_eq!(data["by_op"]["act"]["count"], 2);
+    // Exact TPS: 2 measured acts over 400ms sum => 5.0000 effective_act_tps;
+    // wall_span_ms = 500ms (0.000Z..0.500Z), 2 measured acts => 4.0000 wall_span_tps
+    assert_eq!(data["tps"]["act_count"], 3);
+    assert_eq!(data["tps"]["measured_act_count"], 2);
+    assert_eq!(data["tps"]["sum_act_ms"], 400);
+    assert_eq!(data["tps"]["effective_act_tps"], 5.0);
+    assert_eq!(data["tps"]["wall_span_ms"], 500);
+    assert_eq!(data["tps"]["wall_span_tps"], 4.0);
+    // input_watch_covers_op == false excluded from guard_checked_acts denominator:
+    assert_eq!(data["safety"]["guard_checked_acts"], 1);
+    assert_eq!(data["safety"]["partially_observed_acts"], 1);
+    assert_eq!(data["safety"]["partial_observation_rate"], 0.5);
+    assert_eq!(data["safety"]["non_interference_rate"], 1.0);
+    // Honest naming: bundle_integrity (not "consistency"):
+    assert_eq!(data["safety"]["bundle_integrity"]["checked_bundles"], 1);
+    assert!(data["safety"].get("consistency").is_none());
+
+    // Text output includes parse errors, unmeasured steps, partial observation, bundle_integrity
+    let text_out = Command::cargo_bin("qracer")
+        .unwrap()
+        .args(["evidence", "stats", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("parse_error_lines: 1"), "{text}");
+    assert!(text.contains("partially_observed="), "{text}");
+    assert!(text.contains("bundle_integrity="), "{text}");
+}

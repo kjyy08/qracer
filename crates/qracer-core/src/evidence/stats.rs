@@ -2,12 +2,13 @@
 //! bundle integrity metrics from one or more `steps.jsonl` evidence bundles.
 
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::evidence::{STEPS_FILE, SUMMARY_FILE, StepRecord, Summary, manifest, read_steps};
+use crate::evidence::{STEPS_FILE, SUMMARY_FILE, StepRecord, Summary, manifest};
 use crate::protocol::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub struct ObservationUncertainStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TpsStats {
     pub act_count: u64,
+    pub measured_act_count: u64,
     pub sum_act_ms: u64,
     pub effective_act_tps: f64,
     pub wall_span_ms: u64,
@@ -53,7 +55,7 @@ pub struct TpsStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsistencyStats {
+pub struct BundleIntegrityStats {
     pub checked_bundles: u64,
     pub manifest_present_bundles: u64,
     pub manifest_verified_bundles: u64,
@@ -66,19 +68,23 @@ pub struct SafetyStats {
     pub guard_checked_acts: u64,
     pub disturbed_acts: u64,
     pub non_interference_rate: Option<f64>,
+    pub partially_observed_acts: u64,
+    pub partial_observation_rate: Option<f64>,
     pub focus_disturbed: u64,
     pub window_raised: u64,
     pub pointer_disturbed: u64,
     pub global_input_leaked: u64,
     pub system_capture_indicator_count: u64,
-    pub consistency: ConsistencyStats,
+    pub bundle_integrity: BundleIntegrityStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceStats {
     pub bundles: u64,
     pub steps_total: u64,
-    pub parse_errors: u64,
+    pub unmeasured_steps: u64,
+    pub parse_error_lines: u64,
+    pub skipped_bundles: u64,
     pub by_surface: BTreeMap<String, LatencyStats>,
     pub by_op: BTreeMap<String, LatencyStats>,
     pub by_act_op: BTreeMap<String, LatencyStats>,
@@ -204,6 +210,27 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
+/// Reads `steps.jsonl` line by line so one malformed row does not discard
+/// valid steps in the same bundle. Returns `Err` only if the file itself
+/// cannot be opened or read.
+fn read_steps_tolerant(bundle_dir: &Path) -> std::io::Result<(Vec<StepRecord>, u64)> {
+    let file = std::fs::File::open(bundle_dir.join(STEPS_FILE))?;
+    let reader = std::io::BufReader::new(file);
+    let mut steps = Vec::new();
+    let mut bad_lines = 0u64;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<StepRecord>(&line) {
+            Ok(step) => steps.push(step),
+            Err(_) => bad_lines += 1,
+        }
+    }
+    Ok((steps, bad_lines))
+}
+
 /// Scans `paths` for `steps.jsonl` bundles and computes aggregate latency,
 /// throughput, verdict/effect, uncertainty, and safety statistics.
 pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
@@ -212,67 +239,82 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
     let mut by_op: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut by_act_op: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut steps_total = 0u64;
-    let mut parse_errors = 0u64;
+    let mut unmeasured_steps = 0u64;
+    let mut parse_error_lines = 0u64;
+    let mut skipped_bundles = 0u64;
     let mut verdicts = VerdictDistribution::default();
     let mut effects = EffectDistribution::default();
     let mut uncertain_count = 0u64;
     let mut total_condition_checks = 0u64;
     let mut safety = SafetyStats::default();
     let mut act_count = 0u64;
+    let mut measured_act_count = 0u64;
+    let mut wall_act_count = 0u64;
     let mut sum_act_ms = 0u64;
     let mut wall_span_ms = 0u64;
 
     for bundle_dir in &bundles {
-        safety.consistency.checked_bundles += 1;
+        safety.bundle_integrity.checked_bundles += 1;
         if bundle_dir.join(manifest::MANIFEST_FILE).is_file() {
-            safety.consistency.manifest_present_bundles += 1;
+            safety.bundle_integrity.manifest_present_bundles += 1;
             match manifest::verify(bundle_dir) {
                 Ok(problems) if problems.is_empty() => {
-                    safety.consistency.manifest_verified_bundles += 1;
+                    safety.bundle_integrity.manifest_verified_bundles += 1;
                 }
                 _ => {
-                    safety.consistency.manifest_failed_bundles += 1;
+                    safety.bundle_integrity.manifest_failed_bundles += 1;
                 }
             }
         }
         if let Ok(text) = std::fs::read_to_string(bundle_dir.join(SUMMARY_FILE))
             && let Ok(summary) = serde_json::from_str::<Summary>(&text)
         {
-            safety.consistency.missing_artifacts_total += summary.missing.len() as u64;
+            safety.bundle_integrity.missing_artifacts_total += summary.missing.len() as u64;
         }
 
-        let steps = match read_steps(bundle_dir) {
-            Ok(steps) => steps,
+        let (steps, bad_lines) = match read_steps_tolerant(bundle_dir) {
+            Ok(parsed) => parsed,
             Err(_) => {
-                parse_errors += 1;
+                skipped_bundles += 1;
                 continue;
             }
         };
+        parse_error_lines += bad_lines;
 
         let mut bundle_act_start: Option<jiff::Timestamp> = None;
         let mut bundle_act_end: Option<jiff::Timestamp> = None;
+        let mut bundle_wall_acts = 0u64;
 
         for step in &steps {
             steps_total += 1;
-            let duration = step_duration_ms(step).unwrap_or(0);
+            let measured = step_duration_ms(step);
             let surface = if step.target.adapter.is_empty() {
                 "unknown".to_owned()
             } else {
                 step.target.adapter.clone()
             };
-            by_surface.entry(surface).or_default().push(duration);
-            by_op.entry(step.op.clone()).or_default().push(duration);
+            if let Some(duration) = measured {
+                by_surface.entry(surface).or_default().push(duration);
+                by_op.entry(step.op.clone()).or_default().push(duration);
+            } else {
+                unmeasured_steps += 1;
+            }
 
             if step.op == "act" {
                 act_count += 1;
-                sum_act_ms = sum_act_ms.saturating_add(duration);
-                if let Ok(start) = step.ts_start.parse::<jiff::Timestamp>() {
+                if let Some(duration) = measured {
+                    measured_act_count += 1;
+                    sum_act_ms = sum_act_ms.saturating_add(duration);
+                }
+                if let (Ok(start), Ok(end)) = (
+                    step.ts_start.parse::<jiff::Timestamp>(),
+                    step.ts_end.parse::<jiff::Timestamp>(),
+                ) {
+                    bundle_wall_acts += 1;
                     bundle_act_start = Some(match bundle_act_start {
                         Some(prev) => prev.min(start),
                         None => start,
                     });
-                }
-                if let Ok(end) = step.ts_end.parse::<jiff::Timestamp>() {
                     bundle_act_end = Some(match bundle_act_end {
                         Some(prev) => prev.max(end),
                         None => end,
@@ -290,7 +332,9 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
                             "unknown".to_owned()
                         }
                     });
-                by_act_op.entry(act_op).or_default().push(duration);
+                if let Some(duration) = measured {
+                    by_act_op.entry(act_op).or_default().push(duration);
+                }
 
                 if let Some(verification) = &step.verification {
                     match verification.get("verdict").and_then(Value::as_str) {
@@ -335,7 +379,9 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
                         )
                     );
                 if has_guard {
-                    safety.guard_checked_acts += 1;
+                    let partial_watch = guard.is_some_and(|g| {
+                        g.get("input_watch_covers_op") == Some(&Value::Bool(false))
+                    });
                     let mut disturbed = false;
                     let focus = err_reason == Some("focus_disturbed")
                         || step.foreground_switched == Some(true);
@@ -364,8 +410,13 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
                         safety.global_input_leaked += 1;
                         disturbed = true;
                     }
-                    if disturbed {
-                        safety.disturbed_acts += 1;
+                    if partial_watch {
+                        safety.partially_observed_acts += 1;
+                    } else {
+                        safety.guard_checked_acts += 1;
+                        if disturbed {
+                            safety.disturbed_acts += 1;
+                        }
                     }
                 }
             }
@@ -396,6 +447,7 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
             let span = end.duration_since(start).as_millis();
             if span > 0 {
                 wall_span_ms = wall_span_ms.saturating_add(span as u64);
+                wall_act_count += bundle_wall_acts;
             }
         }
     }
@@ -406,14 +458,17 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
                 / safety.guard_checked_acts as f64,
         )
     });
+    let total_guard_acts = safety.guard_checked_acts + safety.partially_observed_acts;
+    safety.partial_observation_rate = (total_guard_acts > 0)
+        .then(|| round4(safety.partially_observed_acts as f64 / total_guard_acts as f64));
 
     let effective_act_tps = if sum_act_ms > 0 {
-        round4((act_count as f64) * 1000.0 / (sum_act_ms as f64))
+        round4((measured_act_count as f64) * 1000.0 / (sum_act_ms as f64))
     } else {
         0.0
     };
     let wall_span_tps = if wall_span_ms > 0 {
-        round4((act_count as f64) * 1000.0 / (wall_span_ms as f64))
+        round4((wall_act_count as f64) * 1000.0 / (wall_span_ms as f64))
     } else {
         0.0
     };
@@ -426,7 +481,9 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
     Ok(EvidenceStats {
         bundles: bundles.len() as u64,
         steps_total,
-        parse_errors,
+        unmeasured_steps,
+        parse_error_lines,
+        skipped_bundles,
         by_surface: by_surface
             .into_iter()
             .map(|(k, v)| (k, summarize_latencies(v)))
@@ -441,6 +498,7 @@ pub fn collect_stats(paths: &[PathBuf]) -> Result<EvidenceStats> {
             .collect(),
         tps: TpsStats {
             act_count,
+            measured_act_count,
             sum_act_ms,
             effective_act_tps,
             wall_span_ms,
