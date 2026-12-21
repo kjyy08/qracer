@@ -60,6 +60,7 @@ fn action(session: &SessionContext, op: ActionOp) -> ActRequest {
         scroll: None,
         input: InputMode::Human,
         fallback: false,
+        observe_effect: true,
     }
 }
 

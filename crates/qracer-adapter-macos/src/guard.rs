@@ -639,6 +639,18 @@ pub fn try_read_for_target_in_process(
     })
 }
 
+pub fn read_live_for_target(
+    frontmost: Option<i32>,
+    key_focus: Option<i32>,
+    target_pid: i32,
+    target_window: Option<u32>,
+) -> Reading {
+    Reading {
+        window_order: window_order(target_pid, target_window, frontmost),
+        ..read(frontmost, key_focus)
+    }
+}
+
 pub fn read_for_target(
     frontmost: Option<i32>,
     key_focus: Option<i32>,

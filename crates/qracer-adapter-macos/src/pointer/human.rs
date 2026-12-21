@@ -340,10 +340,10 @@ fn focus_flutter_after_click(
 ) -> Step<(bool, Option<Value>)> {
     let win_id = window_of(el, what).ok().and_then(|w| ax::window_id(&w));
     let front_before = world.frontmost_pid();
-    let before_focus = guard::read_for_target(front_before, front_before, pid, win_id);
+    let before_focus = guard::read_live_for_target(front_before, front_before, pid, win_id);
     let focused_now = set_focus(el, what)?;
     let front_after = world.frontmost_pid();
-    let after_focus = guard::read_for_target(front_after, front_after, pid, win_id);
+    let after_focus = guard::read_live_for_target(front_after, front_after, pid, win_id);
     let diag =
         focused_now.then(|| policy::set_focus_guard_diagnostic(pid, &before_focus, &after_focus));
     Ok((focused_now, diag))
