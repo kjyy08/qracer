@@ -325,6 +325,7 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
     };
     let signal = shutdown_signal();
     let mut lifecycle = crate::lifecycle::Lifecycle::start(&home, &options.version);
+    crate::lifecycle::install_panic_hook(home.clone(), options.version.clone());
     // Before anything connects: end what a killed daemon left running.
     let recovered = crate::owned::recover(&home.owned_path(), &home.sandboxes_dir()).await;
     let mut listener = match Listener::bind(&home) {

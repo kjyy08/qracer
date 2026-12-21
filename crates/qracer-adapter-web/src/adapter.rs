@@ -1185,89 +1185,175 @@ impl WebAdapter {
 
     async fn shoot(&self, live: &mut Live, req: &ShotRequest) -> Result<Shot> {
         let page = live.page.clone();
-        let mut params = json!({"format": "png"});
+        let mut clip = None;
         let mut region = None;
-        if let Some(element) = req.element {
-            let generation = live_generation(live, element)?;
-            let (_, backend, object_id) = self.resolve(live, generation, element).await?;
-            let checked = self
-                .run_on_element(&page, &object_id, element, "shot", None)
-                .await;
-            self.release(&page).await;
-            checked?;
-            let (x, y, width, height) = self.quad(&page, backend, element).await?;
-            if width < 1.0 || height < 1.0 {
-                return Err(Error::adapter_failed(format!("e{element} has no area"))
-                    .with_details(json!({"reason": "zero_size"})));
+        let mut stage = "element_resolve";
+        let outcome = async {
+            if let Some(element) = req.element {
+                let generation = live_generation(live, element)?;
+                let (_, backend, object_id) = self.resolve(live, generation, element).await?;
+                let checked = self
+                    .run_on_element(&page, &object_id, element, "shot", None)
+                    .await;
+                self.release(&page).await;
+                checked?;
+                let (x, y, width, height) = self.quad(&page, backend, element).await?;
+                if width < 1.0 || height < 1.0 {
+                    return Err(Error::adapter_failed(format!("e{element} has no area"))
+                        .with_details(json!({"reason": "zero_size"})));
+                }
+                stage = "layout_metrics";
+                let metrics = call(
+                    &page,
+                    self.config.timeout(),
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                )
+                .await?;
+                let viewport = &metrics["cssLayoutViewport"];
+                region = Some(Bounds {
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                });
+                clip = Some(json!({
+                    "x": x + viewport["pageX"].as_f64().unwrap_or(0.0),
+                    "y": y + viewport["pageY"].as_f64().unwrap_or(0.0),
+                    "width": width,
+                    "height": height,
+                    "scale": 1,
+                }));
             }
-            let metrics = call(
+            stage = "capture_screenshot";
+            let params = shot_capture_params(clip);
+            let captured = call(
                 &page,
                 self.config.timeout(),
-                "Page.getLayoutMetrics",
-                json!({}),
+                "Page.captureScreenshot",
+                params,
             )
             .await?;
-            let viewport = &metrics["cssLayoutViewport"];
-            region = Some(Bounds {
-                x,
-                y,
-                w: width,
-                h: height,
-            });
-            params["clip"] = json!({
-                "x": x + viewport["pageX"].as_f64().unwrap_or(0.0),
-                "y": y + viewport["pageY"].as_f64().unwrap_or(0.0),
-                "width": width,
-                "height": height,
-                "scale": 1,
-            });
+            let data = captured["data"].as_str().unwrap_or_default();
+            let bytes = decode_base64(data)?;
+            let (width, height) = png::dimensions(&bytes)?;
+            std::fs::write(&req.dest, &bytes).map_err(|e| {
+                Error::adapter_failed(format!("cannot write {}: {e}", req.dest.display()))
+            })?;
+            tracing::debug!(width, height, "screenshot");
+            stage = "viewport_metrics";
+            let window = self.viewport(&page).await?;
+            stage = "device_pixel_ratio";
+            let ratio = call(
+                &page,
+                self.config.timeout(),
+                "Runtime.evaluate",
+                json!({"expression": "window.devicePixelRatio", "returnByValue": true}),
+            )
+            .await?;
+            let scale = ratio["result"]["value"]
+                .as_f64()
+                .filter(|r| *r > 0.0)
+                .or_else(|| {
+                    let across = region.map_or(window.w, |r| r.w);
+                    (across > 0.0).then(|| f64::from(width) / across)
+                });
+            Ok(Shot {
+                capture: Some(qracer_core::adapter::CaptureInfo {
+                    target_id: None,
+                    process_id: None,
+                    source: "cdp".into(),
+                    system_recording_indicator: false,
+                    coordinate_space: "viewport".into(),
+                    notice: None,
+                }),
+                path: req.dest.clone(),
+                scale,
+                window: Some(window),
+                window_id: None,
+                region,
+                annotated: None,
+            })
         }
-        let captured = call(
-            &page,
-            self.config.timeout(),
-            "Page.captureScreenshot",
-            params,
-        )
-        .await?;
-        let data = captured["data"].as_str().unwrap_or_default();
-        let bytes = decode_base64(data)?;
-        let (width, height) = png::dimensions(&bytes)?;
-        std::fs::write(&req.dest, &bytes).map_err(|e| {
-            Error::adapter_failed(format!("cannot write {}: {e}", req.dest.display()))
-        })?;
-        tracing::debug!(width, height, "screenshot");
-        let window = self.viewport(&page).await?;
-        let ratio = call(
-            &page,
-            self.config.timeout(),
-            "Runtime.evaluate",
-            json!({"expression": "window.devicePixelRatio", "returnByValue": true}),
-        )
-        .await?;
-        let scale = ratio["result"]["value"]
-            .as_f64()
-            .filter(|r| *r > 0.0)
-            .or_else(|| {
-                let across = region.map_or(window.w, |r| r.w);
-                (across > 0.0).then(|| f64::from(width) / across)
-            });
-        Ok(Shot {
-            capture: Some(qracer_core::adapter::CaptureInfo {
-                target_id: None,
-                process_id: None,
-                source: "cdp".into(),
-                system_recording_indicator: false,
-                coordinate_space: "viewport".into(),
-                notice: None,
-            }),
-            path: req.dest.clone(),
-            scale,
-            window: Some(window),
-            window_id: None,
-            region,
-            annotated: None,
-        })
+        .await;
+        match outcome {
+            Ok(shot) => Ok(shot),
+            Err(error) if error.code == ErrorCode::Timeout => {
+                Err(self.diagnose_shot_timeout(&page, error, stage).await)
+            }
+            Err(error) => Err(error),
+        }
     }
+
+    async fn diagnose_shot_timeout(&self, page: &Page, error: Error, cdp_stage: &str) -> Error {
+        let probe_limit = std::time::Duration::from_millis(500);
+        let ready_state = call(
+            page,
+            probe_limit,
+            "Runtime.evaluate",
+            json!({"expression": "document.readyState", "returnByValue": true}),
+        )
+        .await
+        .ok()
+        .and_then(|v| v["result"]["value"].as_str().map(str::to_owned));
+        let visibility_state = call(
+            page,
+            probe_limit,
+            "Runtime.evaluate",
+            json!({"expression": "document.visibilityState", "returnByValue": true}),
+        )
+        .await
+        .ok()
+        .and_then(|v| v["result"]["value"].as_str().map(str::to_owned));
+        let url = tokio::time::timeout(probe_limit, page.url())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .flatten();
+        enrich_shot_timeout_error(
+            error,
+            ready_state,
+            visibility_state,
+            url.as_deref(),
+            self.config.mode,
+            cdp_stage,
+        )
+    }
+}
+
+fn shot_capture_params(clip: Option<Value>) -> Value {
+    let mut params = json!({
+        "format": "png",
+        "fromSurface": true,
+        "captureBeyondViewport": false,
+    });
+    if let Some(clip) = clip {
+        params["clip"] = clip;
+    }
+    params
+}
+
+fn enrich_shot_timeout_error(
+    mut error: Error,
+    ready_state: Option<String>,
+    visibility_state: Option<String>,
+    url: Option<&str>,
+    mode: Mode,
+    cdp_stage: &str,
+) -> Error {
+    if !error.details.is_object() {
+        error.details = json!({"adapter_details": error.details});
+    }
+    let mode_name = match mode {
+        Mode::Launch => "launch",
+        Mode::Connect => "connect",
+    };
+    error.details["ready_state"] = json!(ready_state);
+    error.details["visibility_state"] = json!(visibility_state);
+    error.details["url"] = json!(url.map(tabs::shown_url));
+    error.details["mode"] = json!(mode_name);
+    error.details["cdp_stage"] = json!(cdp_stage);
+    error
 }
 
 /// The generation the ref table was built for; screenshots carry only the element.
@@ -1680,8 +1766,27 @@ impl Adapter for WebAdapter {
         let _interactive = self.capture_gate.enter(false);
         let mut slot = self.live.lock().await;
         let live = slot.as_mut().ok_or_else(not_prepared)?;
-        self.ready_tab(live, true).await?;
-        self.limited("the screenshot", self.shoot(live, &req)).await
+        let page = live.page.clone();
+        if let Err(error) = self.ready_tab(live, true).await {
+            return Err(if error.code == ErrorCode::Timeout {
+                self.diagnose_shot_timeout(&page, error, "ready_tab").await
+            } else {
+                error
+            });
+        }
+        match self.limited("the screenshot", self.shoot(live, &req)).await {
+            Ok(shot) => Ok(shot),
+            Err(error) if error.code == ErrorCode::Timeout => {
+                if error.details.get("cdp_stage").is_some() {
+                    Err(error)
+                } else {
+                    Err(self
+                        .diagnose_shot_timeout(&page, error, "screenshot_total")
+                        .await)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn window(&self, _req: WindowRequest) -> Result<Option<Bounds>> {
@@ -1903,6 +2008,39 @@ mod tests {
             result.err().unwrap().details["reason"],
             "recording_viewport_changed"
         );
+    }
+
+    #[test]
+    fn shot_capture_params_and_timeout_diagnostics_preserve_surface_and_stage() {
+        let full = shot_capture_params(None);
+        assert_eq!(full["format"], "png");
+        assert_eq!(full["fromSurface"], true);
+        assert_eq!(full["captureBeyondViewport"], false);
+        assert!(full.get("clip").is_none());
+
+        let clipped = shot_capture_params(Some(
+            json!({"x": 1.0, "y": 2.0, "width": 30.0, "height": 40.0, "scale": 1}),
+        ));
+        assert_eq!(clipped["fromSurface"], true);
+        assert_eq!(clipped["captureBeyondViewport"], false);
+        assert_eq!(clipped["clip"]["width"], 30.0);
+
+        let base = cdp::timeout("Page.captureScreenshot", std::time::Duration::from_secs(30));
+        let enriched = enrich_shot_timeout_error(
+            base,
+            Some("interactive".into()),
+            Some("hidden".into()),
+            Some("https://user:pass@example.com/app?token=SECRET#frag"),
+            Mode::Launch,
+            "capture_screenshot",
+        );
+        assert_eq!(enriched.code, ErrorCode::Timeout);
+        assert_eq!(enriched.details["ready_state"], "interactive");
+        assert_eq!(enriched.details["visibility_state"], "hidden");
+        assert_eq!(enriched.details["url"], "https://example.com/app?…");
+        assert_eq!(enriched.details["mode"], "launch");
+        assert_eq!(enriched.details["cdp_stage"], "capture_screenshot");
+        assert!(!serde_json::to_string(&enriched).unwrap().contains("SECRET"));
     }
 
     #[tokio::test]

@@ -21,6 +21,8 @@ pub(crate) struct Lifecycle {
     exit_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_sessions_at_exit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panic_location: Option<String>,
 }
 
 fn schema_version() -> u32 {
@@ -66,6 +68,7 @@ impl Lifecycle {
             ended_at: None,
             exit_reason: None,
             open_sessions_at_exit: None,
+            panic_location: None,
         };
         state.persist(home);
         state
@@ -92,6 +95,58 @@ impl Lifecycle {
             tracing::warn!(%error, event = "daemon_state_write_failed", "cannot write daemon state");
         }
     }
+}
+
+/// Records a daemon panic to `run/daemon-state.json` atomically with
+/// `exit_reason: "panic"` and the panic source location (no user text).
+pub(crate) fn record_panic(home: &Home, version: &str, location: &str) {
+    let mut state = read_state(&home.daemon_state_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Lifecycle>(&bytes).ok())
+        .filter(|prev| prev.pid == std::process::id())
+        .unwrap_or_else(|| Lifecycle {
+            schema_version: 1,
+            pid: std::process::id(),
+            version: version.to_owned(),
+            started_at: jiff::Timestamp::now().to_string(),
+            parent_pid: parent_pid(),
+            state: "running".into(),
+            ended_at: None,
+            exit_reason: None,
+            open_sessions_at_exit: None,
+            panic_location: None,
+        });
+    state.state = "stopped".into();
+    state.ended_at = Some(jiff::Timestamp::now().to_string());
+    state.exit_reason = Some("panic".into());
+    state.panic_location = Some(location.to_owned());
+    state.persist(home);
+}
+
+/// Installs a process-wide panic hook for the daemon that logs structured
+/// `daemon_panic` diagnostics to `daemon.log` and records `exit_reason: "panic"`
+/// in `run/daemon-state.json`, then chains to the previous panic hook.
+pub(crate) fn install_panic_hook(home: Home, version: String) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        tracing::error!(
+            event = "daemon_panic",
+            pid = std::process::id(),
+            thread = %thread,
+            location = %location,
+            "daemon panicked"
+        );
+        record_panic(&home, &version, &location);
+        previous(info);
+    }));
 }
 
 fn read_state(path: &Path) -> io::Result<Vec<u8>> {
@@ -166,4 +221,34 @@ fn pid_is_gone(pid: u32) -> bool {
         CloseHandle(handle);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_panic_writes_stopped_panic_state_to_daemon_state_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.ensure_dirs().unwrap();
+        let _lifecycle = Lifecycle::start(&home, "0.4.0 (test)");
+
+        record_panic(
+            &home,
+            "0.4.0 (test)",
+            "crates/qracer-daemon/src/server.rs:42:1",
+        );
+
+        let bytes = std::fs::read(home.daemon_state_path()).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state["schema_version"], 1);
+        assert_eq!(state["state"], "stopped");
+        assert_eq!(state["exit_reason"], "panic");
+        assert!(state["ended_at"].as_str().is_some());
+        assert_eq!(
+            state["panic_location"],
+            "crates/qracer-daemon/src/server.rs:42:1"
+        );
+    }
 }
