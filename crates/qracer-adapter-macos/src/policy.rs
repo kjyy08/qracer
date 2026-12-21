@@ -424,6 +424,58 @@ pub fn set_focus_guard_diagnostic(target: i32, before: &Reading, after: &Reading
     })
 }
 
+/// Upper bound for configurable post-action `focus_settle_ms`.
+pub const MAX_FOCUS_SETTLE_MS: u64 = 1_000;
+
+/// Resolves the frontmost application PID purely in-process when the live
+/// AX focused application agrees with (or has no contradicting) frontmost
+/// layer-0 window owner. Returns `None` on disagreement or missing AX focus
+/// so the caller falls back safely to `lsappinfo`.
+pub fn resolve_in_process_frontmost(
+    ax_focused_pid: Option<i32>,
+    top_window_pid: Option<i32>,
+) -> Option<i32> {
+    let ax_pid = ax_focused_pid?;
+    match top_window_pid {
+        Some(win_pid) if win_pid == ax_pid => Some(ax_pid),
+        None => Some(ax_pid),
+        Some(_) => None,
+    }
+}
+
+/// Returns the owner PID of the frontmost visible, opaque, non-empty layer-0
+/// window from `(window_id, owner_pid, layer, alpha, width, height)` tuples.
+pub fn top_layer0_owner(windows: &[(u32, i32, f64, f64, f64, f64)]) -> Option<i32> {
+    windows
+        .iter()
+        .find(|&&(_, _, layer, alpha, width, height)| {
+            layer == 0.0 && alpha > 0.0 && width > 0.0 && height > 0.0
+        })
+        .map(|&(_, owner, _, _, _, _)| owner)
+}
+
+/// Adaptive post-action focus/Z-order settle wait:
+/// - Explicit `configured_ms` always wins.
+/// - Pure `semantic` AX actions use 50 ms (no synthetic mouse/key activation).
+/// - Steady background Flutter actions (`clickCount = 0`, already active) use
+///   75 ms (half the legacy margin while still detecting delayed ordering).
+/// - All other targeted-input actions preserve the full 150 ms safety margin.
+pub fn effective_focus_settle(
+    configured_ms: Option<u64>,
+    input_class: InputClass,
+    is_steady_flutter: bool,
+) -> std::time::Duration {
+    if let Some(ms) = configured_ms {
+        return std::time::Duration::from_millis(ms);
+    }
+    let ms = match input_class {
+        InputClass::Semantic => 50,
+        _ if is_steady_flutter => 75,
+        _ => 150,
+    };
+    std::time::Duration::from_millis(ms)
+}
+
 /// The table for the permissions this process has now. Every
 /// `permission_denied` entry carries the same message and details as the
 /// adapter's own refusal ([`Permission::denied`]), so the core's refusal
@@ -1111,5 +1163,47 @@ mod tests {
         assert_eq!(diag["raised_target_windows"], json!([700]));
         let calm = set_focus_guard_diagnostic(7, &below, &below);
         assert_eq!(calm["window_raised"], false);
+    }
+
+    #[test]
+    fn in_process_frontmost_and_adaptive_focus_settle_policies() {
+        assert_eq!(resolve_in_process_frontmost(Some(42), Some(42)), Some(42));
+        assert_eq!(resolve_in_process_frontmost(Some(42), None), Some(42));
+        // Disagreement or missing AX focus triggers safe lsappinfo fallback (None).
+        assert_eq!(resolve_in_process_frontmost(Some(42), Some(99)), None);
+        assert_eq!(resolve_in_process_frontmost(None, Some(42)), None);
+
+        // Top layer-0 opaque non-empty window owner extraction.
+        let windows = [
+            (10, 100, 25.0, 1.0, 100.0, 100.0), // overlay layer 25 -> skip
+            (11, 101, 0.0, 0.0, 100.0, 100.0),  // alpha 0 -> skip
+            (12, 102, 0.0, 1.0, 0.0, 100.0),    // zero width -> skip
+            (13, 42, 0.0, 1.0, 800.0, 600.0),   // real frontmost layer-0 window
+            (14, 7, 0.0, 1.0, 800.0, 600.0),
+        ];
+        assert_eq!(top_layer0_owner(&windows), Some(42));
+        assert_eq!(top_layer0_owner(&windows[..3]), None);
+
+        // Adaptive FOCUS_SETTLE: semantic=50ms, steady Flutter=75ms, other targeted=150ms.
+        assert_eq!(
+            effective_focus_settle(None, InputClass::Semantic, false),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            effective_focus_settle(None, InputClass::TargetedInput, true),
+            std::time::Duration::from_millis(75)
+        );
+        assert_eq!(
+            effective_focus_settle(None, InputClass::TargetedInput, false),
+            std::time::Duration::from_millis(150)
+        );
+        assert_eq!(
+            effective_focus_settle(Some(0), InputClass::TargetedInput, false),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            effective_focus_settle(Some(120), InputClass::Semantic, false),
+            std::time::Duration::from_millis(120)
+        );
     }
 }

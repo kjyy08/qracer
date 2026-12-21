@@ -116,6 +116,7 @@ impl Session {
                 scroll: None,
                 input: qracer_core::adapter::InputMode::Semantic,
                 fallback: true,
+                observe_effect: true,
             })
             .await
     }
@@ -343,6 +344,7 @@ async fn fixture_session_reads_acts_captures_and_closes() {
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         })
         .await
         .unwrap_err();

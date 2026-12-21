@@ -613,6 +613,7 @@ impl Session {
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         }
     }
 

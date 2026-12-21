@@ -843,10 +843,23 @@ pub struct ActRequest {
     /// semantically instead (reported as `semantic_fallback`).
     #[serde(default = "fallback_allowed")]
     pub fallback: bool,
+    /// Whether the adapter may run its own post-action effect observation.
+    /// Set to `false` when the daemon is already checking `--expect` or
+    /// `--require-effect` so the adapter does not walk the tree redundantly.
+    #[serde(default = "observe_effect_default", skip_serializing_if = "is_true")]
+    pub observe_effect: bool,
 }
 
 fn fallback_allowed() -> bool {
     true
+}
+
+fn observe_effect_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl ActRequest {
@@ -1738,6 +1751,7 @@ mod tests {
             scroll: None,
             input: InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(wire["element"], 7);

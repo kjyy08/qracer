@@ -406,6 +406,7 @@ impl ActBatchRequest {
             scroll: *scroll,
             input: *input,
             fallback: self.fallback,
+            observe_effect: false,
         })
     }
 }

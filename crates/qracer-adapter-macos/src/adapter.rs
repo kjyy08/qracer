@@ -38,9 +38,6 @@ const KEY_PACE: Duration = Duration::from_millis(40);
 const TYPED_VALUE_WAIT: Duration = Duration::from_millis(1_000);
 const WINDOW_LIST_WAIT: Duration = Duration::from_millis(600);
 
-/// Settle time before the frontmost app is read again after an action.
-const FOCUS_SETTLE: Duration = Duration::from_millis(150);
-
 const LADDER_POLL: Duration = Duration::from_millis(100);
 const LADDER_LIMIT: Duration = Duration::from_secs(3);
 const GENERIC_LADDER: &[&str] = &["AXManualAccessibility"];
@@ -578,7 +575,6 @@ impl MacosAdapter {
     }
 
     async fn reading(&self, target_pid: i32, target_window: Option<u32>) -> policy::Reading {
-        let frontmost = apps::frontmost_pid().await;
         let key_focus = ax::run(
             self.config.timeout(),
             "reading the keyboard focus",
@@ -587,6 +583,14 @@ impl MacosAdapter {
         .await
         .ok()
         .flatten();
+        if let Ok(Some(reading)) = tokio::task::spawn_blocking(move || {
+            guard::try_read_for_target_in_process(key_focus, target_pid, target_window)
+        })
+        .await
+        {
+            return reading;
+        }
+        let frontmost = apps::frontmost_pid_lsappinfo().await;
         tokio::task::spawn_blocking(move || {
             guard::read_for_target(frontmost, key_focus, target_pid, target_window)
         })
@@ -757,7 +761,8 @@ impl MacosAdapter {
             .filter(|(previous, _)| *previous == target)
             .map(|(_, point)| point);
         let started = Instant::now();
-        let Some(duration) = cursor.move_to(target, at) else {
+        let Some(duration) = cursor.move_to_bounded(target, at, self.config.cursor_travel_ms)
+        else {
             self.note(json!({"cursor_overlay_failed": "the overlay process stopped"}));
             live.cursor = None;
             return None;
@@ -858,11 +863,15 @@ impl MacosAdapter {
         let stamp = live.app.stamp;
         let plan = self.entry_plan(req)?;
         Self::check_process(stamp)?;
+        let occ_started = Instant::now();
         let stale = self.check_occlusion(live).await?.stale;
+        let occlusion_ms = occ_started.elapsed().as_millis() as u64;
         let target_window = live
             .bound_window_id
             .or_else(|| live.activation.last_window().map(|w| w.number as u32));
+        let guard_before_started = Instant::now();
         let before = self.reading(stamp.pid, target_window).await;
+        let guard_before_ms = guard_before_started.elapsed().as_millis() as u64;
         if self.watch_person(before.frontmost).await.is_some() {
             live.changes.invalidate();
             self.release_steady_activation(live).await;
@@ -872,14 +881,31 @@ impl MacosAdapter {
         }
         let _invalidate = InvalidateAfter(live.changes);
         let op = req.op;
-        let (mut detail, path, fallback_reason) =
-            self.deliver_entry(live, req, plan, stale, true).await?;
-        tokio::time::sleep(FOCUS_SETTLE).await;
+        let deliver_started = Instant::now();
+        let (mut detail, path, fallback_reason) = self
+            .deliver_entry(live, req, plan, stale, req.observe_effect)
+            .await?;
+        let deliver_ms = deliver_started.elapsed().as_millis() as u64;
+        let input_class = input_class_of(path, &detail);
+        let is_steady_flutter =
+            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+        let settle = policy::effective_focus_settle(
+            self.config.focus_settle_ms,
+            input_class,
+            is_steady_flutter,
+        );
+        let settle_started = Instant::now();
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
+        let focus_settle_ms = settle_started.elapsed().as_millis() as u64;
         let target_window_after = live
             .bound_window_id
             .or_else(|| live.activation.last_window().map(|w| w.number as u32))
             .or(target_window);
+        let guard_after_started = Instant::now();
         let after = self.reading(stamp.pid, target_window_after).await;
+        let guard_after_ms = guard_after_started.elapsed().as_millis() as u64;
         // Before the focus guard: a person who clicked the app moved the
         // focus, not qracer.
         if self.watch_person(after.frontmost).await.is_some() {
@@ -894,6 +920,13 @@ impl MacosAdapter {
         let disturbance =
             policy::disturbance(stamp.pid, &before, &after, guard::coverage()).for_op(op);
         detail["guard"] = disturbance.evidence.clone();
+        detail["adapter_timing_ms"] = json!({
+            "occlusion_check": occlusion_ms,
+            "guard_before": guard_before_ms,
+            "deliver": deliver_ms,
+            "focus_settle": focus_settle_ms,
+            "guard_after": guard_after_ms,
+        });
         if let Err(error) = disturbance.check_after_dispatch(op, detail.clone()) {
             self.note(json!({"focus_guard": disturbance.evidence, "op": op}));
             return Err(error);
@@ -911,13 +944,17 @@ impl MacosAdapter {
             }
             _ => Verification::unknown(),
         };
+        if !stale && detail["effect_observation_basis"] == "accessibility_window_changed" {
+            verification.effect = Some(qracer_core::adapter::Effect::Changed);
+            verification.effect_basis = vec!["fingerprint:window".to_owned()];
+        }
         verification.global_input_events = disturbance.global_events;
         verification.focus_changed = match (before.frontmost, after.frontmost) {
             (Some(b), Some(a)) => Some(b != a),
             _ => None,
         };
         Ok(ActOutcome {
-            input_class: input_class_of(path, &detail),
+            input_class,
             foreground_switched: disturbance.front_switched,
             focus_change_observed: verification.focus_changed,
             detail,

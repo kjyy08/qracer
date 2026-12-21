@@ -584,6 +584,61 @@ pub fn read(frontmost: Option<i32>, key_focus: Option<i32>) -> Reading {
 #[cfg(test)]
 static TEST_READINGS: Mutex<VecDeque<Reading>> = Mutex::new(VecDeque::new());
 
+fn top_layer0_owner_in(windows: &[(u32, i32, CGRect, f64, f64)]) -> Option<i32> {
+    let tuples: Vec<(u32, i32, f64, f64, f64, f64)> = windows
+        .iter()
+        .map(|&(id, owner, rect, layer, alpha)| {
+            (id, owner, layer, alpha, rect.size.width, rect.size.height)
+        })
+        .collect();
+    crate::policy::top_layer0_owner(&tuples)
+}
+
+/// Frontmost visible layer-0 window owner PID from `CGWindowListCopyWindowInfo`.
+pub fn top_layer0_pid() -> Option<i32> {
+    #[cfg(test)]
+    if crate::ax::fake::active() {
+        return None;
+    }
+    top_layer0_owner_in(&window_entries())
+}
+
+/// Attempts to build a full guard [`Reading`] purely in-process using the live
+/// AX focused app and a single `CGWindowListCopyWindowInfo` snapshot. Returns
+/// `None` if the two signals disagree or AX focus is unavailable, signalling
+/// the caller to fall back to `lsappinfo`.
+pub fn try_read_for_target_in_process(
+    key_focus: Option<i32>,
+    target_pid: i32,
+    target_window: Option<u32>,
+) -> Option<Reading> {
+    #[cfg(test)]
+    if let Some(injected) = TEST_READINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pop_front()
+    {
+        return Some(injected);
+    }
+    #[cfg(test)]
+    if crate::ax::fake::active() {
+        return Some(Reading {
+            window_order: None,
+            ..read(key_focus, key_focus)
+        });
+    }
+    let entries = window_entries();
+    let top_pid = top_layer0_owner_in(&entries);
+    let frontmost = crate::policy::resolve_in_process_frontmost(key_focus, top_pid)?;
+    let order = (frontmost != target_pid)
+        .then(|| window_order_in(&entries, target_pid, target_window, Some(frontmost)))
+        .flatten();
+    Some(Reading {
+        window_order: order,
+        ..read(Some(frontmost), key_focus)
+    })
+}
+
 pub fn read_for_target(
     frontmost: Option<i32>,
     key_focus: Option<i32>,

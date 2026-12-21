@@ -1,6 +1,33 @@
 use crate::{toolkit::Toolkit, visibility};
 use qracer_core::adapter::{ActionOp, Bounds, ShotPointTarget, WindowPoint};
 
+/// Upper bound for configurable `cursor_travel_ms`.
+pub const MAX_CURSOR_TRAVEL_MS: u64 = 1_000;
+const DEFAULT_MAX_TRAVEL_SECS: f64 = 0.280;
+
+/// Distance-scaled pointer travel duration (90–280 ms by default), bounded by
+/// an optional `limit_ms` cap (`Some(0)` disables travel wait while the caller
+/// still sends the final `mouseMoved` event).
+pub fn bounded_travel_duration(
+    from: (f64, f64),
+    to: (f64, f64),
+    limit_ms: Option<u64>,
+) -> std::time::Duration {
+    if limit_ms == Some(0) {
+        return std::time::Duration::ZERO;
+    }
+    let distance = (to.0 - from.0).hypot(to.1 - from.1);
+    if distance < 0.5 {
+        return std::time::Duration::ZERO;
+    }
+    let base =
+        std::time::Duration::from_secs_f64((0.09 + distance / 2400.0).min(DEFAULT_MAX_TRAVEL_SECS));
+    match limit_ms {
+        Some(ms) => base.min(std::time::Duration::from_millis(ms)),
+        None => base,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PointerOptions {
     pub flags: u64,
@@ -346,6 +373,20 @@ mod tests {
                 PointerPlan::new(&Bounds::default(), &[], &[], Toolkit::Flutter, key, active);
             assert_eq!(plan.keying_click, expected);
         }
+    }
+
+    #[test]
+    fn bounded_travel_duration_supports_zero_capped_and_default_easing() {
+        let default_far = bounded_travel_duration((0.0, 0.0), (1000.0, 0.0), None);
+        assert_eq!(default_far, std::time::Duration::from_millis(280));
+        let default_same = bounded_travel_duration((10.0, 10.0), (10.0, 10.0), None);
+        assert_eq!(default_same, std::time::Duration::ZERO);
+        let zero = bounded_travel_duration((0.0, 0.0), (1000.0, 0.0), Some(0));
+        assert_eq!(zero, std::time::Duration::ZERO);
+        let capped = bounded_travel_duration((0.0, 0.0), (1000.0, 0.0), Some(45));
+        assert_eq!(capped, std::time::Duration::from_millis(45));
+        let short_uncapped = bounded_travel_duration((0.0, 0.0), (24.0, 0.0), Some(200));
+        assert_eq!(short_uncapped, std::time::Duration::from_millis(100));
     }
 }
 

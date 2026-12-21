@@ -162,6 +162,7 @@ impl SessionTable {
                     scroll: params.scroll,
                     input,
                     fallback: !params.no_fallback,
+                    observe_effect: by_fingerprint,
                 })
                 .await?;
             timing.adapter_ms = adapter_started.elapsed().as_millis() as u64;
@@ -195,24 +196,62 @@ impl SessionTable {
                 pending.fields = fields.clone();
             }
             if let Some(before) = &fingerprint {
-                let post_fp_started = Instant::now();
-                observed_effect = Some(
-                    session
-                        .compare_fingerprint(
-                            Compare {
-                                before,
-                                generation,
-                                element,
-                                within,
-                                dispatch_requested_at: &dispatch_requested_at,
-                                dispatched,
-                            },
-                            &mut fields,
-                            &mut outcome.detail,
-                        )
-                        .await?,
-                );
-                timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
+                let stale = outcome.detail["stale"] == true;
+                let adapter_confirmed = outcome
+                    .verification
+                    .as_ref()
+                    .filter(|v| !stale && v.effect == Some(Effect::Changed))
+                    .map(|v| {
+                        let basis = if v.effect_basis.is_empty() {
+                            vec!["adapter_effect".to_owned()]
+                        } else {
+                            v.effect_basis.clone()
+                        };
+                        (Effect::Changed, basis)
+                    });
+                if let Some((effect, basis)) = adapter_confirmed {
+                    let waited = outcome.detail["effect_latency_ms"]
+                        .as_u64()
+                        .unwrap_or_else(|| dispatched.elapsed().as_millis() as u64);
+                    if let Some(verification) = fields.verification.as_mut() {
+                        verification["effect"] = json!(effect);
+                        verification["effect_basis"] = json!(basis);
+                        verification["effect_window_ms"] = json!(waited);
+                    } else {
+                        fields.verification = Some(json!({
+                            "effect": effect,
+                            "effect_basis": basis,
+                            "effect_window_ms": waited,
+                        }));
+                    }
+                    outcome.detail["effect_timing"] = json!({
+                        "dispatch_requested_at": dispatch_requested_at,
+                        "first_confirmation_at": now(),
+                        "latency_upper_bound_ms": dispatched.elapsed().as_millis(),
+                        "basis": basis,
+                        "deduplicated": true,
+                    });
+                    observed_effect = Some((effect, basis));
+                } else {
+                    let post_fp_started = Instant::now();
+                    observed_effect = Some(
+                        session
+                            .compare_fingerprint(
+                                Compare {
+                                    before,
+                                    generation,
+                                    element,
+                                    within,
+                                    dispatch_requested_at: &dispatch_requested_at,
+                                    dispatched,
+                                },
+                                &mut fields,
+                                &mut outcome.detail,
+                            )
+                            .await?,
+                    );
+                    timing.post_fingerprint_ms = post_fp_started.elapsed().as_millis() as u64;
+                }
             }
             fields.detail = Some(outcome.detail.clone()).filter(|d| !d.is_null());
             Ok((outcome, within))

@@ -107,6 +107,7 @@ impl Session {
                 scroll: None,
                 input,
                 fallback: true,
+                observe_effect: true,
             })
             .await
     }
@@ -131,6 +132,7 @@ impl Session {
                 scroll,
                 input: qracer_core::adapter::InputMode::Semantic,
                 fallback: true,
+                observe_effect: true,
             })
             .await
     }
@@ -1773,6 +1775,7 @@ async fn text_is_selected_and_replaced_by_context_without_the_clipboard() {
             scroll: None,
             input: InputMode::Human,
             fallback: false,
+            observe_effect: true,
         })
         .await
         .unwrap_err();

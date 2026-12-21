@@ -134,12 +134,7 @@ impl Mark {
 }
 
 pub fn travel_duration(from: (f64, f64), to: (f64, f64)) -> Duration {
-    let distance = (to.0 - from.0).hypot(to.1 - from.1);
-    if distance < 0.5 {
-        Duration::ZERO
-    } else {
-        Duration::from_secs_f64((0.09 + distance / 2400.0).min(MAX_TRAVEL.as_secs_f64()))
-    }
+    crate::pointer_plan::bounded_travel_duration(from, to, None)
 }
 
 pub fn interpolate(from: (f64, f64), to: (f64, f64), t: f64, linear: bool) -> (f64, f64) {
@@ -277,10 +272,21 @@ impl Overlay {
     }
 
     pub fn move_to(&mut self, target: Target, point: (f64, f64)) -> Option<Duration> {
+        self.move_to_bounded(target, point, None)
+    }
+
+    pub fn move_to_bounded(
+        &mut self,
+        target: Target,
+        point: (f64, f64),
+        limit_ms: Option<u64>,
+    ) -> Option<Duration> {
         let duration = self
             .position
             .filter(|(previous, _)| *previous == target)
-            .map_or(Duration::ZERO, |(_, from)| travel_duration(from, point));
+            .map_or(Duration::ZERO, |(_, from)| {
+                crate::pointer_plan::bounded_travel_duration(from, point, limit_ms)
+            });
         self.show(Mark::Move(target, point.0, point.1))
             .then_some(duration)
     }

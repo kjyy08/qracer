@@ -33,6 +33,14 @@ pub struct MacosAdapterConfig {
     pub cursor_overlay: bool,
     pub cursor_overlay_in_recordings: bool,
     pub annotate_shots: bool,
+    /// Optional cap in ms for virtual cursor travel (0 disables travel delay
+    /// while still sending the final `mouseMoved` event; `None` keeps the
+    /// default 90–280 ms distance-scaled easing). Maximum 1000 ms.
+    pub cursor_travel_ms: Option<u64>,
+    /// Optional override in ms for the post-action focus/Z-order guard settle
+    /// wait (`None` uses the adaptive policy: 50 ms semantic, 75 ms steady
+    /// background Flutter, 150 ms other targeted input). Maximum 1000 ms.
+    pub focus_settle_ms: Option<u64>,
     /// How element actions are sent when `act` does not say: `human`
     /// (pointer and keys, as a person would) or `semantic` (accessibility
     /// actions).
@@ -54,6 +62,8 @@ impl Default for MacosAdapterConfig {
             cursor_overlay: true,
             cursor_overlay_in_recordings: false,
             annotate_shots: true,
+            cursor_travel_ms: None,
+            focus_settle_ms: None,
             input: InputMode::Human,
         }
     }
@@ -78,6 +88,22 @@ impl MacosAdapterConfig {
                     "macos adapter config: {name} must be greater than 0"
                 )));
             }
+        }
+        if let Some(ms) = config.cursor_travel_ms
+            && ms > crate::pointer_plan::MAX_CURSOR_TRAVEL_MS
+        {
+            return Err(Error::invalid_args(format!(
+                "macos adapter config: cursor_travel_ms must be at most {}",
+                crate::pointer_plan::MAX_CURSOR_TRAVEL_MS
+            )));
+        }
+        if let Some(ms) = config.focus_settle_ms
+            && ms > crate::policy::MAX_FOCUS_SETTLE_MS
+        {
+            return Err(Error::invalid_args(format!(
+                "macos adapter config: focus_settle_ms must be at most {}",
+                crate::policy::MAX_FOCUS_SETTLE_MS
+            )));
         }
         Ok(config)
     }
@@ -368,6 +394,18 @@ mod tests {
         assert_eq!(config.max_nodes, 10);
         assert!(MacosAdapterConfig::from_value(json!({"max_depth": 0})).is_err());
         assert!(MacosAdapterConfig::from_value(json!({"program": "/bin/sh"})).is_err());
+
+        assert_eq!(config.cursor_travel_ms, None);
+        assert_eq!(config.focus_settle_ms, None);
+        let fast = MacosAdapterConfig::from_value(json!({
+            "cursor_travel_ms": 0,
+            "focus_settle_ms": 40
+        }))
+        .unwrap();
+        assert_eq!(fast.cursor_travel_ms, Some(0));
+        assert_eq!(fast.focus_settle_ms, Some(40));
+        assert!(MacosAdapterConfig::from_value(json!({"cursor_travel_ms": 1001})).is_err());
+        assert!(MacosAdapterConfig::from_value(json!({"focus_settle_ms": 1001})).is_err());
     }
 
     /// Harm if it fails: profiles cannot pass a dynamic VM Service info file in

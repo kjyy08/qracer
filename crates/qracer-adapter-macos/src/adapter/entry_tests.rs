@@ -222,6 +222,7 @@ async fn invalid_pointer_options_and_key_chords_refuse_before_input() {
                 scroll: None,
                 input: qracer_core::adapter::InputMode::Human,
                 fallback: false,
+                observe_effect: true,
             })
             .await
             .unwrap_err();
@@ -1476,6 +1477,7 @@ async fn a_failed_check_that_overlaps_a_persons_input_keeps_none_of_their_text()
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: false,
+            observe_effect: true,
         })
     };
     let overwrite = |text: &'static str| {
@@ -2398,6 +2400,7 @@ async fn timeout_after_flutter_background_activation_still_restores_on_cleanup()
         scroll: None,
         input: InputMode::Semantic,
         fallback: false,
+        observe_effect: true,
     };
     let plan = f.adapter.entry_plan(&req).unwrap();
     // Simulate a short AX queue timeout (15 ms < 60 ms click_background sleep)

@@ -66,7 +66,16 @@ impl MacosAdapter {
                 if already_intervention {
                     self.release_steady_activation(live).await;
                 } else if dispatched {
-                    tokio::time::sleep(FOCUS_SETTLE).await;
+                    let is_steady_flutter =
+                        live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+                    let settle = policy::effective_focus_settle(
+                        self.config.focus_settle_ms,
+                        InputClass::TargetedInput,
+                        is_steady_flutter,
+                    );
+                    if !settle.is_zero() {
+                        tokio::time::sleep(settle).await;
+                    }
                     let target_window_after = live
                         .bound_window_id
                         .or_else(|| live.activation.last_window().map(|w| w.number as u32))
@@ -112,7 +121,22 @@ impl MacosAdapter {
                 return Err(error);
             }
         };
-        tokio::time::sleep(FOCUS_SETTLE).await;
+        let max_class = outcome
+            .steps
+            .iter()
+            .filter_map(|s| s.input_class)
+            .max()
+            .unwrap_or(InputClass::Semantic);
+        let is_steady_flutter =
+            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+        let settle = policy::effective_focus_settle(
+            self.config.focus_settle_ms,
+            max_class,
+            is_steady_flutter,
+        );
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
         let target_window_after = live
             .bound_window_id
             .or_else(|| live.activation.last_window().map(|w| w.number as u32))

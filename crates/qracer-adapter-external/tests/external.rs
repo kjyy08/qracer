@@ -149,6 +149,7 @@ async fn runs_each_operation_with_state_round_trip() {
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         })
         .await
         .unwrap();
@@ -172,6 +173,7 @@ async fn runs_each_operation_with_state_round_trip() {
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         })
         .await
         .unwrap_err();
@@ -419,6 +421,7 @@ async fn a_v2_program_gets_points_and_reports_its_window_while_v1_gets_neither()
             scroll: None,
             input: qracer_core::adapter::InputMode::Semantic,
             fallback: true,
+            observe_effect: true,
         })
         .await
         .unwrap();

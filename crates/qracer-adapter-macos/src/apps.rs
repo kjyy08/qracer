@@ -413,12 +413,28 @@ pub async fn quit(stamp: ProcessStamp, grace: Duration) -> String {
     }
 }
 
-/// Pid of the frontmost app as LaunchServices reports it now
-/// (`lsappinfo front`). Read fresh on every call: AppKit's
-/// `NSWorkspace.frontmostApplication` only updates while a main run loop
-/// runs, which the daemon does not have, and the system-wide AX element
-/// cannot answer while the frontmost process does not serve AX requests.
+/// Pid of the frontmost app: prefers an in-process cross-check between live
+/// `AXFocusedApplication` and the frontmost layer-0 window owner from
+/// `CGWindowListCopyWindowInfo` (zero subprocess spawns), falling back to
+/// `lsappinfo` only when the two disagree or AX focus is unavailable.
 pub async fn frontmost_pid() -> Option<i32> {
+    let in_process = tokio::task::spawn_blocking(|| {
+        let ax_pid = crate::ax::focused_app_pid();
+        let top_pid = crate::guard::top_layer0_pid();
+        policy::resolve_in_process_frontmost(ax_pid, top_pid)
+    })
+    .await
+    .ok()
+    .flatten();
+    if in_process.is_some() {
+        return in_process;
+    }
+    frontmost_pid_lsappinfo().await
+}
+
+/// Fallback frontmost PID query via `/usr/bin/lsappinfo` when in-process AX
+/// and window-list signals are unavailable or disagree.
+pub async fn frontmost_pid_lsappinfo() -> Option<i32> {
     let run = |args: Vec<String>| async move {
         let output = tokio::time::timeout(
             Duration::from_secs(2),
