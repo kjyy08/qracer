@@ -324,14 +324,15 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
         return Ok(false);
     };
     let signal = shutdown_signal();
-    let mut lifecycle = crate::lifecycle::Lifecycle::start(&home, &options.version);
+    let mut lifecycle =
+        crate::lifecycle::LifecycleGuard::start(home.clone(), options.version.clone());
     crate::lifecycle::install_panic_hook(home.clone(), options.version.clone());
     // Before anything connects: end what a killed daemon left running.
     let recovered = crate::owned::recover(&home.owned_path(), &home.sandboxes_dir()).await;
     let mut listener = match Listener::bind(&home) {
         Ok(listener) => listener,
         Err(error) => {
-            lifecycle.stop(&home, "error", 0);
+            lifecycle.stop("error", 0);
             return Err(error);
         }
     };
@@ -390,7 +391,17 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
                 }
                 Err(error) => tracing::warn!(%error, "accept failed"),
             },
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = joined
+                    && error.is_panic()
+                {
+                    tracing::error!(
+                        event = "daemon_connection_panicked",
+                        %error,
+                        "connection task panicked; daemon remains running"
+                    );
+                }
+            }
         }
     }
 
@@ -425,7 +436,7 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
     // 5. Remove the socket, then release the lock.
     closed.remove();
     let reason = daemon.exit_reason.lock().expect("exit reason lock");
-    lifecycle.stop(&home, reason.as_deref().unwrap_or("error"), open_sessions);
+    lifecycle.stop(reason.as_deref().unwrap_or("error"), open_sessions);
     drop(lock);
     Ok(true)
 }

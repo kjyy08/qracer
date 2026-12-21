@@ -255,16 +255,21 @@ impl Home {
     }
 
     /// Writes `bytes` to `path` under the home at once (a private sibling,
-    /// then rename), creating private parent directories.
+    /// then rename), creating private parent directories. Uses a per-call
+    /// monotonic sequence number alongside the PID so concurrent writes within
+    /// the same process never collide on the same staging file.
     pub fn write_private(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let failed =
             |e: io::Error| Error::invalid_args(format!("cannot write {}: {e}", path.display()));
         let parent = path
             .parent()
             .ok_or_else(|| failed(io::Error::other("no parent directory")))?;
         create_private_dir(parent).map_err(failed)?;
-        let staged = path.with_extension(format!("tmp-{}", std::process::id()));
-        let _ = fs::remove_file(&staged);
+        let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staged = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
         use std::io::Write;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
