@@ -114,10 +114,13 @@ pub fn user_events_since(cursor: u64) -> (Vec<UserEvent>, u64, bool) {
     (events, log.next, dropped)
 }
 
+/// On-screen window tuple: `(window_id, owner_pid, frame, layer, alpha)`.
+pub type WindowEntry = (u32, i32, CGRect, f64, f64);
+
 /// On-screen windows front to back: number, owner, frame, layer, alpha.
 /// Returns `None` when `CGWindowListCopyWindowInfo` itself fails so callers
 /// can distinguish a window-server query failure from a genuinely empty list.
-fn window_entries() -> Option<Vec<(u32, i32, CGRect, f64, f64)>> {
+fn window_entries() -> Option<Vec<WindowEntry>> {
     let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)?;
     // SAFETY: the list holds dictionaries; items are only downcast.
     let list = unsafe { list.cast_unchecked::<CFType>() };
@@ -488,7 +491,7 @@ pub fn pointer() -> Option<(f64, f64)> {
 }
 
 pub fn window_order_in(
-    windows: &[(u32, i32, CGRect, f64, f64)],
+    windows: &[WindowEntry],
     target_pid: i32,
     target_window: Option<u32>,
     frontmost_pid: Option<i32>,
@@ -586,7 +589,7 @@ pub fn read(frontmost: Option<i32>, key_focus: Option<i32>) -> Reading {
 #[cfg(test)]
 static TEST_READINGS: Mutex<VecDeque<Reading>> = Mutex::new(VecDeque::new());
 
-fn top_layer0_owner_in(windows: &[(u32, i32, CGRect, f64, f64)]) -> Option<i32> {
+fn top_layer0_owner_in(windows: &[WindowEntry]) -> Option<i32> {
     let tuples: Vec<(u32, i32, f64, f64, f64, f64)> = windows
         .iter()
         .map(|&(id, owner, rect, layer, alpha)| {
