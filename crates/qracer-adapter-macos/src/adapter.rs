@@ -881,18 +881,23 @@ impl MacosAdapter {
         }
         let _invalidate = InvalidateAfter(live.changes);
         let op = req.op;
+        let was_steady_flutter =
+            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
         let deliver_started = Instant::now();
         let (mut detail, path, fallback_reason) = self
             .deliver_entry(live, req, plan, stale, req.observe_effect)
             .await?;
         let deliver_ms = deliver_started.elapsed().as_millis() as u64;
         let input_class = input_class_of(path, &detail);
-        let is_steady_flutter =
-            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+        let already_steady_flutter = policy::is_already_steady_flutter(
+            live.toolkit,
+            was_steady_flutter,
+            live.activation.steady().is_some(),
+        );
         let settle = policy::effective_focus_settle(
             self.config.focus_settle_ms,
             input_class,
-            is_steady_flutter,
+            already_steady_flutter,
         );
         let settle_started = Instant::now();
         if !settle.is_zero() {

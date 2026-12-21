@@ -41,7 +41,7 @@ const RIPPLE: Duration = Duration::from_millis(380);
 pub const FRAME: Duration = Duration::from_millis(16);
 const EXIT_WAIT: Duration = Duration::from_secs(1);
 pub const DRAG_DURATION: Duration = Duration::from_millis(150);
-pub const MAX_TRAVEL: Duration = Duration::from_millis(280);
+pub const MAX_TRAVEL: Duration = crate::pointer_plan::DEFAULT_MAX_TRAVEL;
 static TARGET_CHANGED: AtomicBool = AtomicBool::new(false);
 static GEOMETRY_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -54,6 +54,7 @@ pub struct Target {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mark {
     Move(Target, f64, f64),
+    MoveFor(Target, f64, f64, Duration),
     Click(Target, f64, f64),
     Drag(Target, f64, f64),
     DragFor(Target, f64, f64, Duration),
@@ -63,6 +64,14 @@ pub enum Mark {
 
 impl Mark {
     pub fn line(self) -> String {
+        if let Self::MoveFor(t, x, y, duration) = self {
+            return format!(
+                "move {} {} {x:e} {y:e} {}\n",
+                t.pid,
+                t.window,
+                duration.as_millis()
+            );
+        }
         if let Self::DragFor(t, x, y, duration) = self {
             return format!(
                 "drag {} {} {x:e} {y:e} {}\n",
@@ -73,6 +82,7 @@ impl Mark {
         }
         let (kind, t, x, y) = match self {
             Self::Move(t, x, y) => ("move", t, x, y),
+            Self::MoveFor(..) => unreachable!(),
             Self::Click(t, x, y) => ("click", t, x, y),
             Self::Drag(t, x, y) => ("drag", t, x, y),
             Self::DragFor(..) => unreachable!(),
@@ -94,6 +104,11 @@ impl Mark {
         }
         let target = Target { pid, window };
         match kind {
+            "move" if duration.is_some() => {
+                let millis = duration?.parse::<u64>().ok()?;
+                crate::pointer_plan::parse_move_duration_ms(millis)
+                    .map(|duration| Mark::MoveFor(target, x, y, duration))
+            }
             "drag" if duration.is_some() => {
                 let millis = duration?.parse::<u64>().ok()?;
                 (16..=5000).contains(&millis).then_some(Mark::DragFor(
@@ -115,6 +130,7 @@ impl Mark {
     fn target(self) -> Target {
         match self {
             Self::Move(t, ..)
+            | Self::MoveFor(t, ..)
             | Self::Click(t, ..)
             | Self::Drag(t, ..)
             | Self::DragFor(t, ..)
@@ -125,6 +141,7 @@ impl Mark {
     fn point(self) -> (f64, f64) {
         match self {
             Self::Move(_, x, y)
+            | Self::MoveFor(_, x, y, _)
             | Self::Click(_, x, y)
             | Self::Drag(_, x, y)
             | Self::DragFor(_, x, y, _)
@@ -287,8 +304,11 @@ impl Overlay {
             .map_or(Duration::ZERO, |(_, from)| {
                 crate::pointer_plan::bounded_travel_duration(from, point, limit_ms)
             });
-        self.show(Mark::Move(target, point.0, point.1))
-            .then_some(duration)
+        let mark = match limit_ms {
+            Some(_) => Mark::MoveFor(target, point.0, point.1, duration),
+            None => Mark::Move(target, point.0, point.1),
+        };
+        self.show(mark).then_some(duration)
     }
 
     pub fn show(&mut self, mark: Mark) -> bool {
@@ -1024,6 +1044,7 @@ fn run_inner() -> i32 {
                 let started = Instant::now();
                 let duration = match mark {
                     Mark::Move(..) => travel_duration(from, to),
+                    Mark::MoveFor(_, _, _, duration) => duration,
                     Mark::Drag(..) => DRAG_DURATION,
                     Mark::DragFor(_, _, _, duration) => duration,
                     Mark::Click(..) | Mark::Semantic(..) => Duration::ZERO,
@@ -1095,6 +1116,8 @@ mod tests {
         let target = Target { pid: 9, window: 42 };
         for mark in [
             Mark::Move(target, 10.5, -20.0),
+            Mark::MoveFor(target, 10.5, -20.0, Duration::ZERO),
+            Mark::MoveFor(target, 10.5, -20.0, Duration::from_millis(45)),
             Mark::Click(target, 0.0, 1440.25),
             Mark::Drag(target, 20.0, 30.0),
             Mark::DragFor(target, 20.0, 30.0, Duration::from_millis(1200)),

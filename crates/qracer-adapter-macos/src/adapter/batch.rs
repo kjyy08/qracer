@@ -48,6 +48,8 @@ impl MacosAdapter {
             refused.map_err(Error::before_dispatch)?;
         }
         let _invalidate = InvalidateAfter(live.changes);
+        let was_steady_flutter =
+            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
         let mut sequence = Sequence {
             adapter: self,
             live,
@@ -66,12 +68,15 @@ impl MacosAdapter {
                 if already_intervention {
                     self.release_steady_activation(live).await;
                 } else if dispatched {
-                    let is_steady_flutter =
-                        live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+                    let already_steady_flutter = policy::is_already_steady_flutter(
+                        live.toolkit,
+                        was_steady_flutter,
+                        live.activation.steady().is_some(),
+                    );
                     let settle = policy::effective_focus_settle(
                         self.config.focus_settle_ms,
                         InputClass::TargetedInput,
-                        is_steady_flutter,
+                        already_steady_flutter,
                     );
                     if !settle.is_zero() {
                         tokio::time::sleep(settle).await;
@@ -91,29 +96,20 @@ impl MacosAdapter {
                             policy::disturbance(stamp.pid, &before, &after, guard::coverage())
                                 .for_ops(&ops);
                         error.details["guard"] = disturbance.evidence.clone();
-                        if let Err(mut guard_error) = disturbance.check(ops[0]) {
+                        let batch_detail = json!({
+                            "guard": disturbance.evidence,
+                            "partial_detail": error.details.get("detail").cloned().unwrap_or(Value::Null),
+                        });
+                        if let Err(guard_error) = disturbance.check_after_batch_dispatch(
+                            ops[0],
+                            batch_detail,
+                            Some(&error),
+                        ) {
                             self.note(json!({
                                 "focus_guard": disturbance.evidence,
                                 "op": "batch",
                                 "after_error": error.details["reason"],
                             }));
-                            for key in [
-                                "count",
-                                "dispatched_count",
-                                "failed_index",
-                                "steps",
-                                "action_dispatched",
-                                "phase",
-                                "retry",
-                            ] {
-                                if let Some(val) = error.details.get(key) {
-                                    guard_error.details[key] = val.clone();
-                                }
-                            }
-                            guard_error.details["prior_error"] = json!({
-                                "reason": error.details["reason"],
-                                "message": error.message,
-                            });
                             return Err(guard_error);
                         }
                     }
@@ -127,12 +123,15 @@ impl MacosAdapter {
             .filter_map(|s| s.input_class)
             .max()
             .unwrap_or(InputClass::Semantic);
-        let is_steady_flutter =
-            live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+        let already_steady_flutter = policy::is_already_steady_flutter(
+            live.toolkit,
+            was_steady_flutter,
+            live.activation.steady().is_some(),
+        );
         let settle = policy::effective_focus_settle(
             self.config.focus_settle_ms,
             max_class,
-            is_steady_flutter,
+            already_steady_flutter,
         );
         if !settle.is_zero() {
             tokio::time::sleep(settle).await;
@@ -152,7 +151,18 @@ impl MacosAdapter {
         }
         let disturbance =
             policy::disturbance(stamp.pid, &before, &after, guard::coverage()).for_ops(&ops);
-        if let Err(error) = disturbance.check(ops[0]) {
+        let mut batch_detail = json!({
+            "guard": disturbance.evidence,
+            "steps": outcome
+                .steps
+                .iter()
+                .map(qracer_core::batch::BatchStep::facts)
+                .collect::<Vec<_>>(),
+        });
+        if stale {
+            batch_detail["stale"] = json!(true);
+        }
+        if let Err(error) = disturbance.check_after_batch_dispatch(ops[0], batch_detail, None) {
             self.note(json!({"focus_guard": disturbance.evidence, "op": "batch"}));
             return Err(batch::interrupted(error, &outcome.steps, count, count));
         }

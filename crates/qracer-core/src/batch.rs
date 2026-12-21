@@ -496,7 +496,16 @@ pub fn interrupted(
     error.details["steps"] = Value::Array(steps.iter().map(BatchStep::facts).collect());
     if dispatched > 0 || error.details["action_dispatched"] == true {
         error.details["action_dispatched"] = json!(true);
-        error.details["phase"] = json!("partial_action");
+        let is_post_guard = error.details["phase"] == "post_action_guard";
+        if is_post_guard {
+            error.details["batch_state"] = json!(if failed_index >= count {
+                "complete"
+            } else {
+                "partial"
+            });
+        } else {
+            error.details["phase"] = json!("partial_action");
+        }
         error.details["retry"] = json!("observe_only");
     }
     error

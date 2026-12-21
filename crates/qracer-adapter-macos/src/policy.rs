@@ -369,6 +369,41 @@ impl Disturbance {
             }
         }
     }
+
+    /// Like [`Self::check_after_dispatch`], for `act_batch`: keeps
+    /// `phase: "post_action_guard"`, `action_dispatched: true`,
+    /// `retry: "observe_only"`, and masked `detail`, while preserving batch
+    /// progress metadata (`batch_state`: `"complete"` vs `"partial"`,
+    /// `count`, `dispatched_count`, `failed_index`, `steps`, and redacted
+    /// `prior_error` when a mid-batch error occurred first).
+    pub fn check_after_batch_dispatch(
+        &self,
+        op: ActionOp,
+        detail: Value,
+        prior_error: Option<&Error>,
+    ) -> Result<()> {
+        match self.check_after_dispatch(op, detail) {
+            Ok(()) => Ok(()),
+            Err(mut guard_error) => {
+                if let Some(prior) = prior_error {
+                    for key in ["count", "dispatched_count", "failed_index", "steps"] {
+                        if let Some(val) = prior.details.get(key) {
+                            guard_error.details[key] = without_field_values(val.clone());
+                        }
+                    }
+                    guard_error.details["batch_state"] = json!("partial");
+                    guard_error.details["prior_error"] = json!({
+                        "reason": prior.details["reason"],
+                        "phase": prior.details["phase"],
+                        "message": prior.message,
+                    });
+                } else {
+                    guard_error.details["batch_state"] = json!("complete");
+                }
+                Err(guard_error)
+            }
+        }
+    }
 }
 
 /// `detail` without the field values it read back: after a person used the
@@ -424,23 +459,63 @@ pub fn set_focus_guard_diagnostic(target: i32, before: &Reading, after: &Reading
     })
 }
 
+/// Attaches a `set_focus_guard` diagnostic to a subsequent key-input or
+/// value-verification error, redacting any field values in `error.details` so
+/// secret text is never leaked alongside the diagnostic.
+pub fn attach_set_focus_guard_to_error(mut error: Error, guard_diag: Option<&Value>) -> Error {
+    let Some(diag) = guard_diag else {
+        return error;
+    };
+    if !error.details.is_object() {
+        error.details = match error.details {
+            Value::Null => json!({}),
+            other => json!({"adapter_details": other}),
+        };
+    }
+    error.details = without_field_values(error.details);
+    error.details["set_focus_guard"] = without_field_values(diag.clone());
+    error
+}
+
 /// Upper bound for configurable post-action `focus_settle_ms`.
 pub const MAX_FOCUS_SETTLE_MS: u64 = 1_000;
 
+/// Result of querying the window server for the frontmost visible layer-0
+/// window owner PID. Distinguishes a genuine empty window list from a query
+/// failure so uncertain window-server states always trigger safe fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowListFrontmost {
+    Owner(i32),
+    Empty,
+    QueryFailed,
+}
+
 /// Resolves the frontmost application PID purely in-process when the live
-/// AX focused application agrees with (or has no contradicting) frontmost
-/// layer-0 window owner. Returns `None` on disagreement or missing AX focus
-/// so the caller falls back safely to `lsappinfo`.
+/// AX focused application agrees with the frontmost layer-0 window owner (or
+/// the window list query succeeded and was genuinely empty). Returns `None` on
+/// disagreement, missing AX focus, or window-list query failure so the caller
+/// falls back safely to `lsappinfo`.
 pub fn resolve_in_process_frontmost(
     ax_focused_pid: Option<i32>,
-    top_window_pid: Option<i32>,
+    window_list: WindowListFrontmost,
 ) -> Option<i32> {
     let ax_pid = ax_focused_pid?;
-    match top_window_pid {
-        Some(win_pid) if win_pid == ax_pid => Some(ax_pid),
-        None => Some(ax_pid),
-        Some(_) => None,
+    match window_list {
+        WindowListFrontmost::Owner(win_pid) if win_pid == ax_pid => Some(ax_pid),
+        WindowListFrontmost::Empty => Some(ax_pid),
+        WindowListFrontmost::Owner(_) | WindowListFrontmost::QueryFailed => None,
     }
+}
+
+/// Returns whether the Flutter target was ALREADY in steady background
+/// activation before dispatch (and remained steady after). Initial activation
+/// returns `false` so it preserves the full 150 ms focus/Z-order settle margin.
+pub fn is_already_steady_flutter(
+    toolkit: crate::toolkit::Toolkit,
+    steady_before: bool,
+    steady_after: bool,
+) -> bool {
+    toolkit == crate::toolkit::Toolkit::Flutter && steady_before && steady_after
 }
 
 /// Returns the owner PID of the frontmost visible, opaque, non-empty layer-0
@@ -1167,11 +1242,27 @@ mod tests {
 
     #[test]
     fn in_process_frontmost_and_adaptive_focus_settle_policies() {
-        assert_eq!(resolve_in_process_frontmost(Some(42), Some(42)), Some(42));
-        assert_eq!(resolve_in_process_frontmost(Some(42), None), Some(42));
-        // Disagreement or missing AX focus triggers safe lsappinfo fallback (None).
-        assert_eq!(resolve_in_process_frontmost(Some(42), Some(99)), None);
-        assert_eq!(resolve_in_process_frontmost(None, Some(42)), None);
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Owner(42)),
+            Some(42)
+        );
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Empty),
+            Some(42)
+        );
+        // Disagreement, query failure, or missing AX focus triggers safe lsappinfo fallback (None).
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Owner(99)),
+            None
+        );
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::QueryFailed),
+            None
+        );
+        assert_eq!(
+            resolve_in_process_frontmost(None, WindowListFrontmost::Owner(42)),
+            None
+        );
 
         // Top layer-0 opaque non-empty window owner extraction.
         let windows = [
@@ -1204,6 +1295,170 @@ mod tests {
         assert_eq!(
             effective_focus_settle(Some(120), InputClass::Semantic, false),
             std::time::Duration::from_millis(120)
+        );
+    }
+
+    #[test]
+    fn batch_post_action_guard_preserves_phase_and_masks_values_for_complete_and_partial() {
+        let below = Reading {
+            frontmost: Some(3),
+            key_focus: Some(3),
+            pointer: Some((10.0, 10.0)),
+            global_events: Some(0),
+            other_pointer_events: Some(0),
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: false,
+                windows_above_target: 1,
+                frontmost_windows_above_target: vec![300],
+                frontmost_windows_below_target: vec![],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![300],
+                    frontmost_windows_below: vec![],
+                }],
+            }),
+        };
+        let raised = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: true,
+                windows_above_target: 0,
+                frontmost_windows_above_target: vec![],
+                frontmost_windows_below_target: vec![300],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![],
+                    frontmost_windows_below: vec![300],
+                }],
+            }),
+            ..below.clone()
+        };
+        let d = disturbance(7, &below, &raised, Some("mouse_and_keyboard"))
+            .for_ops(&[ActionOp::Click, ActionOp::TypeText]);
+        let secret = "BATCH-SECRET-9876";
+
+        // 1. All items dispatched -> post-action guard fails
+        let complete_err = d
+            .check_after_batch_dispatch(
+                ActionOp::Click,
+                json!({"guard": d.evidence, "typed": {"value": secret}}),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(complete_err.details["phase"], "post_action_guard");
+        assert_eq!(complete_err.details["action_dispatched"], true);
+        assert_eq!(complete_err.details["retry"], "observe_only");
+        assert_eq!(complete_err.details["batch_state"], "complete");
+        assert!(
+            !serde_json::to_string(&complete_err)
+                .unwrap()
+                .contains(secret)
+        );
+
+        // 2. Partial items dispatched, mid-batch error -> post-action guard fails
+        let prior = Error::adapter_failed("mid-batch failed").with_details(json!({
+            "reason": "element_gone",
+            "count": 3,
+            "dispatched_count": 1,
+            "failed_index": 1,
+            "steps": [{"index": 0, "op": "click", "status": "dispatched"}],
+            "action_dispatched": true,
+            "phase": "partial_action",
+            "retry": "observe_only",
+            "detail": {"value_after": secret},
+        }));
+        let partial_err = d
+            .check_after_batch_dispatch(
+                ActionOp::Click,
+                json!({"guard": d.evidence, "partial_detail": prior.details["detail"]}),
+                Some(&prior),
+            )
+            .unwrap_err();
+        assert_eq!(partial_err.details["phase"], "post_action_guard");
+        assert_eq!(partial_err.details["batch_state"], "partial");
+        assert_eq!(partial_err.details["count"], 3);
+        assert_eq!(partial_err.details["dispatched_count"], 1);
+        assert_eq!(partial_err.details["failed_index"], 1);
+        assert_eq!(partial_err.details["prior_error"]["reason"], "element_gone");
+        assert_eq!(
+            partial_err.details["prior_error"]["phase"],
+            "partial_action"
+        );
+        assert!(
+            !serde_json::to_string(&partial_err)
+                .unwrap()
+                .contains(secret)
+        );
+    }
+
+    #[test]
+    fn flutter_initial_activation_keeps_150ms_and_set_focus_guard_propagates_redacted_on_error() {
+        // Initial activation: steady_before=false, steady_after=true -> NOT already steady -> 150ms!
+        assert!(!is_already_steady_flutter(
+            crate::toolkit::Toolkit::Flutter,
+            false,
+            true
+        ));
+        assert_eq!(
+            effective_focus_settle(
+                None,
+                InputClass::TargetedInput,
+                is_already_steady_flutter(crate::toolkit::Toolkit::Flutter, false, true)
+            ),
+            std::time::Duration::from_millis(150)
+        );
+        // Subsequent steady action: steady_before=true, steady_after=true -> 75ms
+        assert!(is_already_steady_flutter(
+            crate::toolkit::Toolkit::Flutter,
+            true,
+            true
+        ));
+        assert_eq!(
+            effective_focus_settle(
+                None,
+                InputClass::TargetedInput,
+                is_already_steady_flutter(crate::toolkit::Toolkit::Flutter, true, true)
+            ),
+            std::time::Duration::from_millis(75)
+        );
+
+        // set_focus_guard attached to subsequent key failure error redacts field values
+        let secret = "KEY-ERR-SECRET-55";
+        let err = Error::adapter_failed("value rejected").with_details(json!({
+            "reason": "value_rejected",
+            "actual": secret,
+        }));
+        let diag = json!({"window_raised": true, "raised_target_windows": [700]});
+        let enriched = attach_set_focus_guard_to_error(err, Some(&diag));
+        assert_eq!(enriched.details["set_focus_guard"]["window_raised"], true);
+        assert_eq!(
+            enriched.details["actual"],
+            json!({"redacted": true, "chars": secret.chars().count()})
+        );
+        assert!(!serde_json::to_string(&enriched).unwrap().contains(secret));
+    }
+
+    #[test]
+    fn window_list_query_failure_is_distinguished_from_empty_window_list() {
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Owner(42)),
+            Some(42)
+        );
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Empty),
+            Some(42)
+        );
+        // Query failure MUST trigger fallback (None), unlike a genuinely empty list!
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::QueryFailed),
+            None
+        );
+        assert_eq!(
+            resolve_in_process_frontmost(Some(42), WindowListFrontmost::Owner(99)),
+            None
         );
     }
 }

@@ -265,6 +265,57 @@ fn a_first_entry_stopped_after_part_of_its_input_is_a_partial_action() {
     assert_eq!(error.details["retry"], "observe_only");
 }
 
+#[test]
+fn interrupted_preserves_post_action_guard_phase_for_complete_and_partial_batches() {
+    let steps = vec![BatchStep {
+        index: 0,
+        op: BatchOp::Act(ActionOp::Click),
+        status: StepStatus::Dispatched,
+        started_ms: 0,
+        ended_ms: 5,
+        input_class: Some(InputClass::TargetedInput),
+        input_path: Some(InputMode::Human),
+        fallback_reason: None,
+        foreground_switched: false,
+        detail: json!({}),
+    }];
+    let complete = interrupted(
+        Error::adapter_failed("window raised").with_details(json!({
+            "reason": "window_raised",
+            "action_dispatched": true,
+            "phase": "post_action_guard",
+            "retry": "observe_only",
+            "detail": {"guard": {"window_raised": true}},
+        })),
+        &steps,
+        1,
+        1,
+    );
+    assert_eq!(complete.details["phase"], "post_action_guard");
+    assert_eq!(complete.details["batch_state"], "complete");
+    assert_eq!(complete.details["action_dispatched"], true);
+    assert_eq!(complete.details["dispatched_count"], 1);
+    assert_eq!(complete.details["count"], 1);
+    assert_eq!(complete.details["detail"]["guard"]["window_raised"], true);
+
+    let partial = interrupted(
+        Error::adapter_failed("window raised after partial").with_details(json!({
+            "reason": "window_raised",
+            "action_dispatched": true,
+            "phase": "post_action_guard",
+            "retry": "observe_only",
+            "detail": {"guard": {"window_raised": true}},
+        })),
+        &steps,
+        1,
+        2,
+    );
+    assert_eq!(partial.details["phase"], "post_action_guard");
+    assert_eq!(partial.details["batch_state"], "partial");
+    assert_eq!(partial.details["dispatched_count"], 1);
+    assert_eq!(partial.details["count"], 2);
+}
+
 type Step = fn(&mut Vec<u64>, Delivery) -> Result<Option<ActOutcome>>;
 
 struct Script {

@@ -163,100 +163,103 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                 } else {
                     (false, None)
                 };
-            let pid = job.pid;
-            let (cleared_by, length) = if job.toolkit == Toolkit::Flutter {
-                // Posted cmd+a does not select in a Flutter field, and its
-                // editing element comes and goes between key events, so the
-                // selection is made without reading it; the value read back
-                // at the end decides.
-                let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
-                used = act1.used.or(used);
-                let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+shift+up")?;
-                used = act2.used.or(used);
-                ("end_then_select_to_start", None)
-            } else {
-                let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+a")?;
-                used = act1.used.or(used);
-                let held = ax::text_attribute(&el, "AXValue")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                let length = held.encode_utf16().count();
-                let cleared_by = if length == 0 {
-                    "empty"
-                } else if ax::range_attribute(&el, "AXSelectedTextRange")
-                    == Some((0, length as isize))
-                {
-                    "select_all"
-                } else {
-                    let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+            let after_focus = (|| -> Step<HumanDone> {
+                let pid = job.pid;
+                let (cleared_by, length) = if job.toolkit == Toolkit::Flutter {
+                    // Posted cmd+a does not select in a Flutter field, and its
+                    // editing element comes and goes between key events, so the
+                    // selection is made without reading it; the value read back
+                    // at the end decides.
+                    let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                    used = act1.used.or(used);
+                    let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+shift+up")?;
                     used = act2.used.or(used);
-                    for _ in 0..length {
-                        let (_, act3) = keys_on(world, job, ActionOp::Key, "delete")?;
-                        used = act3.used.or(used);
-                    }
-                    "end_and_delete"
-                };
-                (cleared_by, Some(length))
-            };
-            let value = job.value.clone().unwrap_or_default();
-            let (mut detail, activation) = if value.is_empty() {
-                if cleared_by != "empty" && cleared_by != "end_and_delete" {
-                    keys_on(world, job, ActionOp::Key, "delete")?
+                    ("end_then_select_to_start", None)
                 } else {
-                    (json!({}), ActivationEffect::unchanged(job.synthetic_active))
+                    let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+a")?;
+                    used = act1.used.or(used);
+                    let held = ax::text_attribute(&el, "AXValue")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let length = held.encode_utf16().count();
+                    let cleared_by = if length == 0 {
+                        "empty"
+                    } else if ax::range_attribute(&el, "AXSelectedTextRange")
+                        == Some((0, length as isize))
+                    {
+                        "select_all"
+                    } else {
+                        let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                        used = act2.used.or(used);
+                        for _ in 0..length {
+                            let (_, act3) = keys_on(world, job, ActionOp::Key, "delete")?;
+                            used = act3.used.or(used);
+                        }
+                        "end_and_delete"
+                    };
+                    (cleared_by, Some(length))
+                };
+                let value = job.value.clone().unwrap_or_default();
+                let (mut detail, activation) = if value.is_empty() {
+                    if cleared_by != "empty" && cleared_by != "end_and_delete" {
+                        keys_on(world, job, ActionOp::Key, "delete")?
+                    } else {
+                        (json!({}), ActivationEffect::unchanged(job.synthetic_active))
+                    }
+                } else {
+                    let (detail, activation) = type_text_for_replace(world, job, &value)?;
+                    job.synthetic_active = activation.steady;
+                    (detail, activation)
+                };
+                used = activation.used.or(used);
+                let deadline = Instant::now() + SETTLE_WAIT;
+                let after = loop {
+                    let after = ax::text_attribute(&text_reader(pid, &el), "AXValue")
+                        .ok()
+                        .flatten();
+                    if after.as_deref() == Some(value.as_str()) || Instant::now() >= deadline {
+                        break after;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                if after.as_deref() != Some(value.as_str()) {
+                    return Err(Failure::Other(
+                        Error::adapter_failed(format!(
+                            "{what}: after select-all and typing, the field does not hold the value"
+                        ))
+                        .with_details(json!({
+                            "reason": "value_rejected",
+                            "actual": after,
+                            "cleared_by": cleared_by,
+                            "held_length": length,
+                            "input_source": keys::input_source(),
+                        })),
+                    ));
                 }
-            } else {
-                let (detail, activation) = type_text_for_replace(world, job, &value)?;
-                job.synthetic_active = activation.steady;
-                (detail, activation)
-            };
-            used = activation.used.or(used);
-            let deadline = Instant::now() + SETTLE_WAIT;
-            let after = loop {
-                let after = ax::text_attribute(&text_reader(pid, &el), "AXValue")
-                    .ok()
-                    .flatten();
-                if after.as_deref() == Some(value.as_str()) || Instant::now() >= deadline {
-                    break after;
+                detail["value_after"] = json!(after);
+                detail["verified"] = json!(true);
+                detail["cleared_by"] = json!(cleared_by);
+                detail["note"] =
+                    json!("the field's value, as the app reports it, shows the typed text");
+                if ax_focus {
+                    detail["ax_focus_after_click"] = json!(AX_FOCUS_NOTE);
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            if after.as_deref() != Some(value.as_str()) {
-                return Err(Failure::Other(
-                    Error::adapter_failed(format!(
-                        "{what}: after select-all and typing, the field does not hold the value"
-                    ))
-                    .with_details(json!({
-                        "reason": "value_rejected",
-                        "actual": after,
-                        "cleared_by": cleared_by,
-                        "held_length": length,
-                        "input_source": keys::input_source(),
-                    })),
-                ));
-            }
-            detail["value_after"] = json!(after);
-            detail["verified"] = json!(true);
-            detail["cleared_by"] = json!(cleared_by);
-            detail["note"] =
-                json!("the field's value, as the app reports it, shows the typed text");
-            if ax_focus {
-                detail["ax_focus_after_click"] = json!(AX_FOCUS_NOTE);
-            }
-            if let Some(guard_diag) = set_focus_guard {
-                detail["set_focus_guard"] = guard_diag;
-            }
-            if let Some(clicked) = clicked {
-                detail["click"] = clicked.detail;
-            }
-            Ok(human(
-                detail,
-                ActivationEffect {
-                    used,
-                    steady: job.synthetic_active,
-                },
-            ))
+                if let Some(guard_diag) = &set_focus_guard {
+                    detail["set_focus_guard"] = guard_diag.clone();
+                }
+                if let Some(clicked) = clicked {
+                    detail["click"] = clicked.detail;
+                }
+                Ok(human(
+                    detail,
+                    ActivationEffect {
+                        used,
+                        steady: job.synthetic_active,
+                    },
+                ))
+            })();
+            after_focus.map_err(|failure| attach_set_focus_guard(failure, set_focus_guard.as_ref()))
         }
         ActionOp::ScrollIntoView => scroll_into_view(world, job, &el, what),
         ActionOp::TypeText => {
@@ -278,7 +281,8 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     (false, None)
                 };
             let value = job.value.clone().unwrap_or_default();
-            let (mut detail, activation) = keys_on(world, job, ActionOp::TypeText, &value)?;
+            let (mut detail, activation) = keys_on(world, job, ActionOp::TypeText, &value)
+                .map_err(|failure| attach_set_focus_guard(failure, set_focus_guard.as_ref()))?;
             used = activation.used.or(used);
             if let Some(clicked) = clicked {
                 detail["click"] = clicked.detail;
@@ -347,6 +351,15 @@ fn focus_flutter_after_click(
     let diag =
         focused_now.then(|| policy::set_focus_guard_diagnostic(pid, &before_focus, &after_focus));
     Ok((focused_now, diag))
+}
+
+fn attach_set_focus_guard(failure: Failure, guard_diag: Option<&Value>) -> Failure {
+    match failure {
+        Failure::Other(error) => {
+            Failure::Other(policy::attach_set_focus_guard_to_error(error, guard_diag))
+        }
+        other => other,
+    }
 }
 
 /// How long the field may take to show the value it was given.

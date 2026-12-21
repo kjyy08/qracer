@@ -115,55 +115,56 @@ pub fn user_events_since(cursor: u64) -> (Vec<UserEvent>, u64, bool) {
 }
 
 /// On-screen windows front to back: number, owner, frame, layer, alpha.
-fn window_entries() -> Vec<(u32, i32, CGRect, f64, f64)> {
-    let Some(list) =
-        CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)
-    else {
-        return Vec::new();
-    };
+/// Returns `None` when `CGWindowListCopyWindowInfo` itself fails so callers
+/// can distinguish a window-server query failure from a genuinely empty list.
+fn window_entries() -> Option<Vec<(u32, i32, CGRect, f64, f64)>> {
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)?;
     // SAFETY: the list holds dictionaries; items are only downcast.
     let list = unsafe { list.cast_unchecked::<CFType>() };
-    list.iter()
-        .filter_map(|item| item.downcast::<CFDictionary>().ok())
-        .filter_map(|info| {
-            // SAFETY: keys are CFStrings, values only read and downcast.
-            let info =
-                unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(info) };
-            let number = |key: &CFString| {
-                info.get(key)
-                    .and_then(|v| v.downcast_ref::<CFNumber>().and_then(|n| n.as_f64()))
-            };
-            // SAFETY: framework constants.
-            let (id, owner, layer, alpha) = unsafe {
-                (
-                    number(kCGWindowNumber)?,
-                    number(kCGWindowOwnerPID)?,
-                    number(kCGWindowLayer),
-                    number(kCGWindowAlpha),
-                )
-            };
-            // SAFETY: framework constant.
-            let bounds = unsafe { info.get(kCGWindowBounds) }?
-                .downcast::<CFDictionary>()
-                .ok()?;
-            let mut rect = CGRect::ZERO;
-            // SAFETY: `rect` is a valid out pointer.
-            unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) }
-                .then_some(())?;
-            Some((
-                id as u32,
-                owner as i32,
-                rect,
-                layer.unwrap_or(0.0),
-                alpha.unwrap_or(1.0),
-            ))
-        })
-        .collect()
+    Some(
+        list.iter()
+            .filter_map(|item| item.downcast::<CFDictionary>().ok())
+            .filter_map(|info| {
+                // SAFETY: keys are CFStrings, values only read and downcast.
+                let info =
+                    unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(info) };
+                let number = |key: &CFString| {
+                    info.get(key)
+                        .and_then(|v| v.downcast_ref::<CFNumber>().and_then(|n| n.as_f64()))
+                };
+                // SAFETY: framework constants.
+                let (id, owner, layer, alpha) = unsafe {
+                    (
+                        number(kCGWindowNumber)?,
+                        number(kCGWindowOwnerPID)?,
+                        number(kCGWindowLayer),
+                        number(kCGWindowAlpha),
+                    )
+                };
+                // SAFETY: framework constant.
+                let bounds = unsafe { info.get(kCGWindowBounds) }?
+                    .downcast::<CFDictionary>()
+                    .ok()?;
+                let mut rect = CGRect::ZERO;
+                // SAFETY: `rect` is a valid out pointer.
+                unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) }
+                    .then_some(())?;
+                Some((
+                    id as u32,
+                    owner as i32,
+                    rect,
+                    layer.unwrap_or(0.0),
+                    alpha.unwrap_or(1.0),
+                ))
+            })
+            .collect(),
+    )
 }
 
 /// On-screen windows front to back: number, owner, frame, layer.
 fn window_owners() -> Vec<(u32, i32, CGRect, f64)> {
     window_entries()
+        .unwrap_or_default()
         .into_iter()
         .map(|(id, owner, rect, layer, _)| (id, owner, rect, layer))
         .collect()
@@ -567,7 +568,8 @@ fn window_order(
     if frontmost_pid.is_none() || frontmost_pid == Some(target_pid) {
         return None;
     }
-    window_order_in(&window_entries(), target_pid, target_window, frontmost_pid)
+    let entries = window_entries()?;
+    window_order_in(&entries, target_pid, target_window, frontmost_pid)
 }
 
 pub fn read(frontmost: Option<i32>, key_focus: Option<i32>) -> Reading {
@@ -594,19 +596,29 @@ fn top_layer0_owner_in(windows: &[(u32, i32, CGRect, f64, f64)]) -> Option<i32> 
     crate::policy::top_layer0_owner(&tuples)
 }
 
-/// Frontmost visible layer-0 window owner PID from `CGWindowListCopyWindowInfo`.
-pub fn top_layer0_pid() -> Option<i32> {
+/// Frontmost visible layer-0 window owner PID from `CGWindowListCopyWindowInfo`,
+/// distinguishing query failure from a genuinely empty window list.
+pub fn top_layer0_pid() -> crate::policy::WindowListFrontmost {
     #[cfg(test)]
     if crate::ax::fake::active() {
-        return None;
+        return crate::policy::WindowListFrontmost::Empty;
     }
-    top_layer0_owner_in(&window_entries())
+    match window_entries() {
+        Some(entries) => top_layer0_owner_in(&entries).map_or(
+            crate::policy::WindowListFrontmost::Empty,
+            crate::policy::WindowListFrontmost::Owner,
+        ),
+        None => {
+            tracing::debug!("CGWindowListCopyWindowInfo returned null; falling back to lsappinfo");
+            crate::policy::WindowListFrontmost::QueryFailed
+        }
+    }
 }
 
 /// Attempts to build a full guard [`Reading`] purely in-process using the live
 /// AX focused app and a single `CGWindowListCopyWindowInfo` snapshot. Returns
-/// `None` if the two signals disagree or AX focus is unavailable, signalling
-/// the caller to fall back to `lsappinfo`.
+/// `None` if the window-list query fails, the two signals disagree, or AX
+/// focus is unavailable, signalling the caller to fall back to `lsappinfo`.
 pub fn try_read_for_target_in_process(
     key_focus: Option<i32>,
     target_pid: i32,
@@ -627,9 +639,15 @@ pub fn try_read_for_target_in_process(
             ..read(key_focus, key_focus)
         });
     }
-    let entries = window_entries();
-    let top_pid = top_layer0_owner_in(&entries);
-    let frontmost = crate::policy::resolve_in_process_frontmost(key_focus, top_pid)?;
+    let Some(entries) = window_entries() else {
+        tracing::debug!("CGWindowListCopyWindowInfo failed during guard reading; falling back");
+        return None;
+    };
+    let window_list = top_layer0_owner_in(&entries).map_or(
+        crate::policy::WindowListFrontmost::Empty,
+        crate::policy::WindowListFrontmost::Owner,
+    );
+    let frontmost = crate::policy::resolve_in_process_frontmost(key_focus, window_list)?;
     let order = (frontmost != target_pid)
         .then(|| window_order_in(&entries, target_pid, target_window, Some(frontmost)))
         .flatten();
@@ -639,16 +657,37 @@ pub fn try_read_for_target_in_process(
     })
 }
 
+fn read_for_target_impl(
+    frontmost: Option<i32>,
+    key_focus: Option<i32>,
+    target_pid: i32,
+    target_window: Option<u32>,
+    use_test_queue: bool,
+) -> Reading {
+    #[cfg(test)]
+    if use_test_queue
+        && let Some(injected) = TEST_READINGS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+    {
+        return injected;
+    }
+    #[cfg(not(test))]
+    let _ = use_test_queue;
+    Reading {
+        window_order: window_order(target_pid, target_window, frontmost),
+        ..read(frontmost, key_focus)
+    }
+}
+
 pub fn read_live_for_target(
     frontmost: Option<i32>,
     key_focus: Option<i32>,
     target_pid: i32,
     target_window: Option<u32>,
 ) -> Reading {
-    Reading {
-        window_order: window_order(target_pid, target_window, frontmost),
-        ..read(frontmost, key_focus)
-    }
+    read_for_target_impl(frontmost, key_focus, target_pid, target_window, false)
 }
 
 pub fn read_for_target(
@@ -657,18 +696,7 @@ pub fn read_for_target(
     target_pid: i32,
     target_window: Option<u32>,
 ) -> Reading {
-    #[cfg(test)]
-    if let Some(injected) = TEST_READINGS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop_front()
-    {
-        return injected;
-    }
-    Reading {
-        window_order: window_order(target_pid, target_window, frontmost),
-        ..read(frontmost, key_focus)
-    }
+    read_for_target_impl(frontmost, key_focus, target_pid, target_window, true)
 }
 
 #[cfg(test)]

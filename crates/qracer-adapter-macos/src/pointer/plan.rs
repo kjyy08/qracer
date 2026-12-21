@@ -3,7 +3,15 @@ use qracer_core::adapter::{ActionOp, Bounds, ShotPointTarget, WindowPoint};
 
 /// Upper bound for configurable `cursor_travel_ms`.
 pub const MAX_CURSOR_TRAVEL_MS: u64 = 1_000;
-const DEFAULT_MAX_TRAVEL_SECS: f64 = 0.280;
+/// Default upper bound for distance-scaled virtual pointer travel (single
+/// source of truth shared between `pointer_plan` and `overlay`).
+pub const DEFAULT_MAX_TRAVEL: std::time::Duration = std::time::Duration::from_millis(280);
+
+/// Validates an explicit move duration (in ms) parsed from the cursor overlay
+/// wire protocol (`0..=MAX_CURSOR_TRAVEL_MS`).
+pub fn parse_move_duration_ms(millis: u64) -> Option<std::time::Duration> {
+    (millis <= MAX_CURSOR_TRAVEL_MS).then(|| std::time::Duration::from_millis(millis))
+}
 
 /// Distance-scaled pointer travel duration (90–280 ms by default), bounded by
 /// an optional `limit_ms` cap (`Some(0)` disables travel wait while the caller
@@ -20,8 +28,9 @@ pub fn bounded_travel_duration(
     if distance < 0.5 {
         return std::time::Duration::ZERO;
     }
-    let base =
-        std::time::Duration::from_secs_f64((0.09 + distance / 2400.0).min(DEFAULT_MAX_TRAVEL_SECS));
+    let base = std::time::Duration::from_secs_f64(
+        (0.09 + distance / 2400.0).min(DEFAULT_MAX_TRAVEL.as_secs_f64()),
+    );
     match limit_ms {
         Some(ms) => base.min(std::time::Duration::from_millis(ms)),
         None => base,
@@ -387,6 +396,17 @@ mod tests {
         assert_eq!(capped, std::time::Duration::from_millis(45));
         let short_uncapped = bounded_travel_duration((0.0, 0.0), (24.0, 0.0), Some(200));
         assert_eq!(short_uncapped, std::time::Duration::from_millis(100));
+        assert_eq!(DEFAULT_MAX_TRAVEL, std::time::Duration::from_millis(280));
+        assert_eq!(parse_move_duration_ms(0), Some(std::time::Duration::ZERO));
+        assert_eq!(
+            parse_move_duration_ms(45),
+            Some(std::time::Duration::from_millis(45))
+        );
+        assert_eq!(
+            parse_move_duration_ms(MAX_CURSOR_TRAVEL_MS),
+            Some(std::time::Duration::from_millis(MAX_CURSOR_TRAVEL_MS))
+        );
+        assert_eq!(parse_move_duration_ms(MAX_CURSOR_TRAVEL_MS + 1), None);
     }
 }
 
