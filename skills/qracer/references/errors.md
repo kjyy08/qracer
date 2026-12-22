@@ -25,12 +25,12 @@ Exit codes: 0 success, 1 execution failure (adapter error, unmet condition), 2 u
 | `invalid_args` | Fix the arguments. Read `details.reason` |
 | `map_invalid` | Fix the file:line entries in `details.errors[]` |
 | `session_not_found` | The session was cleaned up or the daemon restarted. Start from `prepare` |
-| `stale_ref` | `snapshot` again (`shot` again for coordinates). If `details.reason` is `app_exited`, `pid_reused` or `target_exited`, start a new session |
+| `stale_ref` | Take a full `snapshot` (`shot` again for coordinates); do **not** use `snapshot --diff` right after `stale_ref`, `element_gone`, `document_replaced`, or `partial_action`. **Loop-break exception:** if `details.reason` is `resume_needs_snapshot` with `details.latest_snapshot.basis: "window_covered"`, stop repeating `snapshot`; tell the requester the window is covered and only `snapshot` → `resume` once visible. If `details.reason` is `app_exited`, `pid_reused` or `target_exited`, start a new session |
 | `unsupported` | The action is not available for that adapter or target. Use another path and report it as unsupported |
 | `permission_denied` | A permission (`details.permission`, `details.executable`) or a protected interval (`protected_interval`). qracer does not open permission dialogs. After the user grants it in System Settings, restart the daemon with `qracer daemon stop` |
 | `focus_required` | Switch to a semantic action, or use `--allow-foreground` only with the user's permission |
 | `timeout` | Check `details.action_dispatched`. If `true`, do not resend; observe |
-| `adapter_failed` | Read `details.reason` (`covered`, `user_intervention`, `focus_disturbed`, `app_not_running`, etc.) |
+| `adapter_failed` | Read `details.reason`, `details.action_dispatched`, and `details.retry`. For `observation_uncertain` (`retry: observe_only`, `condition_status: unverified`, `met: null`): never resend input, stop repeating identical `wait` calls, ask the user to expose/uncover the window, and if unresolved report `unverified (observation_uncertain)`. For post-action safety guards (`focus_disturbed`, `window_raised`, `pointer_disturbed`, `global_input_leaked`): all record `action_dispatched: true`, `phase: "post_action_guard"`, `retry: "observe_only"` — never resend; observe and report as-is with evidence. Also handles `covered`, `user_intervention` / `user_intervention_paused` (do not resend; `snapshot` → `resume`), and `app_not_running` |
 | `output_limit` | The external adapter exceeded its output limit |
 | `daemon_unavailable` | Could not connect to the daemon. `qracer daemon status` |
 | `version_mismatch` | A daemon of a different version or build (`build_mismatch`) has open sessions. `cleanup` with the qracer that opened them, or `qracer daemon stop` (cleans up all sessions) and retry. With no open sessions, it switches to the new build's daemon automatically |

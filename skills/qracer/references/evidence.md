@@ -36,10 +36,20 @@ Read the three states separately; never merge them into a single "success" in a 
 
 ## Latency and safety aggregation
 
-Every recorded session step in `steps.jsonl` carries monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/`act_batch`), matching the CLI reply identically (including error replies in `error.details.timing_ms`). Pre-record refusals rejected before a step is created—such as `shot` refused during a protected interval (`reason: "protected_interval"`), closed/unknown session errors, or `wait --after` validation refusals—append no `steps.jsonl` row. Aggregate one or more bundles or an evidence root directory with:
+Timing-instrumented command steps in `steps.jsonl` (`prepare`, `snapshot`, `act`, `wait`, `shot`, `resume`, `tab`, `cleanup`) carry monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/batches), matching the CLI reply identically (including error replies in `error.details.timing_ms`).
+
+- **Untimed recorded rows (`unmeasured_steps`):** internal or lifecycle rows that are appended without `detail.timing_ms` — `protect` boundary rows (`protect start`/`end`), internal follow-up `expect`/`effect` rows emitted by `act`, `link` rows, and rollback `cleanup` rows (such as `link_lost` rollback).
+- **Pre-record refusals:** rejections that happen before a step is created — such as `shot` refused during a protected interval (`reason: "protected_interval"`), closed/unknown session errors, or `wait --after` validation refusals — append no `steps.jsonl` row at all.
+
+Aggregate one or more session bundle directories, evidence root directories, or `steps.jsonl` file paths with:
 
 ```sh
-qracer evidence stats <bundle-or-root...> --json
+qracer evidence stats <bundle-or-root-or-steps.jsonl...> --json
 ```
 
-This reports per-surface and per-op `p50_ms`/`p95_ms`/`p99_ms`, `tps`, verdict/effect distributions, `observation_uncertain` rate, non-interference guard metrics, system capture indicator counts, and manifest integrity verification.
+Reported fields include:
+- Latency: `by_surface`, `by_op`, and `by_act_op` (`count`, `p50_ms`/`p95_ms`/`p99_ms`, `min_ms`, `max_ms`, `mean_ms`).
+- Throughput (`tps`): `effective_act_tps` (measured acts over summed measured act duration) and `wall_span_tps` (acts over bundle wall-clock span).
+- Accounting & tolerance: `bundles`, `steps_total`, `unmeasured_steps`, `parse_error_lines`, `skipped_bundles`.
+- Outcomes & uncertainty: `verdict_distribution`, `effect_distribution`, `observation_uncertain` (`count`, `total_condition_checks`, `rate`).
+- Safety & integrity (`safety`): `non_interference_rate`, `guard_checked_acts`, `partially_observed_acts`, `partial_observation_rate`, disturbance counts (`focus_disturbed`, `window_raised`, `pointer_disturbed`, `global_input_leaked`), `system_capture_indicator_count`, and `bundle_integrity` (manifest verification and missing artifacts).
