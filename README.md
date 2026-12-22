@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0891B2?style=flat" alt="License: Apache-2.0" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.95%2B-6366F1?style=flat&amp;logo=rust&amp;logoColor=white" alt="Rust 1.95 or later" /></a>
   <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Web%20%7C%20VM-4493F8?style=flat-square" alt="Targets: macOS, Windows, Linux, Web and VM" />
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-v0.3.0-22D3EE?style=flat" alt="Version 0.3.0" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-v0.3.1-22D3EE?style=flat" alt="Version 0.3.1" /></a>
 </p>
 
 <p align="center">

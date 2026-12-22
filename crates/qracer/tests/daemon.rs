@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{TestHome, assert_manifest_matches, pid_alive, steps, wait_until};
@@ -50,6 +50,109 @@ fn recovery_validates_output_even_when_the_muxer_claims_success() {
         hash,
         qracer_core::evidence::manifest::sha256_file(&source).unwrap()
     );
+}
+
+fn ffmpeg(args: &[&str]) {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?} {output:?}");
+}
+
+fn encode_recording(video: &Path, fps: &str, frames: &str, output_options: &[&str]) {
+    let source = format!("testsrc=size=64x64:rate={fps}");
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        &source,
+        "-frames:v",
+        frames,
+        "-g",
+        fps,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-pix_fmt",
+        "yuv420p",
+        "-frag_duration",
+        "1000000",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+    ];
+    args.extend(output_options);
+    args.push(video.to_str().unwrap());
+    ffmpeg(&args);
+}
+
+fn assert_recovers(home: &TestHome, name: &str, encode: impl FnOnce(&Path)) {
+    let bundle = home.path().join(name);
+    std::fs::create_dir_all(bundle.join("recordings")).unwrap();
+    encode(&bundle.join("recordings/review.partial.mp4"));
+    std::fs::write(
+        bundle.join("recordings/timeline.jsonl"),
+        "{\"kind\":\"start\"}\n",
+    )
+    .unwrap();
+    let out = home.path().join(format!("recovered-{name}"));
+    let data = home.ok(&[
+        "record",
+        "recover",
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        data["recovery"]["playback_validation"]["first_middle_last_decode"], true,
+        "{data:#}"
+    );
+}
+
+#[test]
+fn recovery_accepts_an_interrupted_recording_below_ten_fps() {
+    if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+        eprintln!("SKIPPED low frame rate recovery: set QRACER_RECORDING_TESTS=1");
+        return;
+    }
+    let home = TestHome::new();
+    for (fps, frames) in [("3", "7"), ("5", "9"), ("8", "1"), ("10", "15")] {
+        assert_recovers(&home, &format!("fps-{fps}"), |video| {
+            encode_recording(video, fps, frames, &[])
+        });
+    }
+}
+
+#[test]
+fn recovery_accepts_a_last_frame_longer_than_the_average_interval() {
+    if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+        eprintln!("SKIPPED variable interval recovery: set QRACER_RECORDING_TESTS=1");
+        return;
+    }
+    let home = TestHome::new();
+    let segments = home.path().join("segments");
+    std::fs::create_dir_all(&segments).unwrap();
+    let timescale = ["-video_track_timescale", "90000"];
+    encode_recording(&segments.join("30.mp4"), "30", "15", &timescale);
+    encode_recording(&segments.join("10.mp4"), "10", "1", &timescale);
+    let list = segments.join("list.txt");
+    std::fs::write(&list, "file 30.mp4\nfile 10.mp4\n").unwrap();
+    assert_recovers(&home, "variable", |video| {
+        ffmpeg(&[
+            "-f",
+            "concat",
+            "-i",
+            list.to_str().unwrap(),
+            "-c",
+            "copy",
+            video.to_str().unwrap(),
+        ]);
+    });
 }
 
 #[test]

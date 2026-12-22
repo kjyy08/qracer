@@ -202,6 +202,8 @@ fn io_error(error: impl std::fmt::Display) -> Error {
     Error::adapter_failed(format!("recording I/O failed: {error}"))
 }
 
+const MAX_DIAGNOSTIC_BYTES: usize = 8192;
+
 async fn encoder_diagnostic(mut stderr: tokio::process::ChildStderr) -> String {
     let mut saved = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -209,7 +211,7 @@ async fn encoder_diagnostic(mut stderr: tokio::process::ChildStderr) -> String {
         if read == 0 {
             break;
         }
-        let keep = read.min(8192usize.saturating_sub(saved.len()));
+        let keep = read.min(MAX_DIAGNOSTIC_BYTES.saturating_sub(saved.len()));
         saved.extend_from_slice(&buffer[..keep]);
     }
     String::from_utf8_lossy(&saved).into_owned()
@@ -1027,6 +1029,7 @@ async fn start(
             );
         }
         let mut video = partial.clone();
+        let mut diagnostics = json!({"encoder_exit":encoder_exit, "encoder_stderr":encoder_stderr});
         if state == "complete" {
             let completed = dir.join("review.mp4");
             let finalized = match remux_recording_video(&partial, &completed).await {
@@ -1043,7 +1046,8 @@ async fn start(
                     let _ = std::fs::remove_file(&completed);
                     recording_failure(&mut state, &mut reason, "size_limit", &mut failures);
                 }
-                Err(_) => {
+                Err(error) => {
+                    diagnostics["video_finalization_error"] = json!(error);
                     let _ = std::fs::remove_file(&completed);
                     recording_failure(
                         &mut state,
@@ -1054,7 +1058,7 @@ async fn start(
                 }
             }
         }
-        let mut summary = json!({"state":state, "reason":reason, "failures":failures, "diagnostics":{"encoder_exit":encoder_exit,"encoder_stderr":encoder_stderr}, "video":video.file_name().unwrap_or_default().to_string_lossy(), "video_path":video, "frames":frames, "fps":fps, "duration_ms":duration_ms, "elapsed_ms":elapsed_ms, "gap_frames":gaps, "held_gap_frames":held_gaps, "source_frames_skipped":dropped, "scheduler_gap_frames":scheduler_gaps, "silent":true, "timeline":"timeline.jsonl", "playback_validation":validation.ok(), "evidence_dir":dir.parent().map(|p| p.display().to_string())});
+        let mut summary = json!({"state":state, "reason":reason, "failures":failures, "diagnostics":diagnostics, "video":video.file_name().unwrap_or_default().to_string_lossy(), "video_path":video, "frames":frames, "fps":fps, "duration_ms":duration_ms, "elapsed_ms":elapsed_ms, "gap_frames":gaps, "held_gap_frames":held_gaps, "source_frames_skipped":dropped, "scheduler_gap_frames":scheduler_gaps, "silent":true, "timeline":"timeline.jsonl", "playback_validation":playback_validation_summary(validation), "evidence_dir":dir.parent().map(|p| p.display().to_string())});
         if append(
             &events,
             json!({"kind":"stop", "pts_ms":duration_ms, "summary":summary}),
@@ -1162,6 +1166,38 @@ async fn validate_video(path: &Path, expected_ms: u64) -> Result<Value> {
     inspect_recording_video(path, Some(expected_ms)).await
 }
 
+fn playback_sample_seconds(duration: f64, last_frame: f64) -> [f64; 3] {
+    [0.0, (duration / 2.0).min(last_frame), last_frame]
+        .map(|position| (position * 1000.0).floor() / 1000.0)
+}
+
+fn probe_seconds(value: &Value) -> Option<f64> {
+    value
+        .as_str()?
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+}
+
+fn last_frame_seconds(probe: &Value) -> Option<f64> {
+    let last_timestamp = probe["packets"]
+        .as_array()?
+        .iter()
+        .filter_map(|packet| probe_seconds(&packet["pts_time"]))
+        .reduce(f64::max)?;
+    let last_frame = last_timestamp - probe_seconds(&probe["format"]["start_time"])?;
+    (last_frame >= 0.0).then_some(last_frame)
+}
+
+fn playback_validation_summary(validation: Result<Value>) -> Value {
+    validation.unwrap_or_else(|error| json!({"error":error}))
+}
+
+fn media_tool_diagnostics(output: &std::process::Output) -> Value {
+    let stderr = &output.stderr[..output.stderr.len().min(MAX_DIAGNOSTIC_BYTES)];
+    json!({"exit_code":output.status.code(), "stderr":String::from_utf8_lossy(stderr)})
+}
+
 pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> Result<Value> {
     let probe = tokio::time::timeout(
         Duration::from_secs(3),
@@ -1170,7 +1206,7 @@ pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> R
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_name,width,height",
+                "format=duration,start_time:stream=codec_name,width,height:packet=pts_time",
                 "-of",
                 "json",
             ])
@@ -1182,7 +1218,8 @@ pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> R
     .map_err(|_| Error::new(ErrorCode::Timeout, "video probe timed out"))?
     .map_err(io_error)?;
     if !probe.status.success() {
-        return Err(Error::adapter_failed("video probe failed"));
+        return Err(Error::adapter_failed("video probe failed")
+            .with_details(json!({"diagnostics":media_tool_diagnostics(&probe)})));
     }
     let data: Value = serde_json::from_slice(&probe.stdout).map_err(io_error)?;
     if data["streams"]
@@ -1200,17 +1237,17 @@ pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> R
             "recording must contain one bounded H.264 video stream and no audio",
         ));
     }
-    let seconds = data["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
+    let seconds = probe_seconds(&data["format"]["duration"])
+        .filter(|seconds| *seconds > 0.0)
         .ok_or_else(|| Error::adapter_failed("video has no duration"))?;
     if expected_ms.is_some_and(|expected| (seconds * 1000.0 - expected as f64).abs() > 250.0) {
         return Err(Error::adapter_failed(
             "video duration does not match the monotonic frame timeline",
         ));
     }
-    for seconds in [0.0, seconds / 2.0, (seconds - 0.1).max(0.0)] {
+    let last_frame = last_frame_seconds(&data)
+        .ok_or_else(|| Error::adapter_failed("video has no frame timestamps"))?;
+    for position in playback_sample_seconds(seconds, last_frame) {
         let output = tokio::time::timeout(
             Duration::from_secs(3),
             Command::new("ffmpeg")
@@ -1222,7 +1259,7 @@ pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> R
                     "-threads",
                     "1",
                     "-ss",
-                    &format!("{seconds:.3}"),
+                    &format!("{position:.3}"),
                 ])
                 .arg("-i")
                 .arg(path)
@@ -1238,15 +1275,17 @@ pub async fn inspect_recording_video(path: &Path, expected_ms: Option<u64>) -> R
                     "pipe:1",
                 ])
                 .stdin(Stdio::null())
-                .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .output(),
         )
         .await
-        .map_err(|_| Error::new(ErrorCode::Timeout, "video seek timed out"))?
+        .map_err(|_| {
+            Error::new(ErrorCode::Timeout, "video seek timed out")
+                .with_details(json!({"position_seconds":position}))
+        })?
         .map_err(io_error)?;
         if !output.status.success() || png_size(&output.stdout).is_none() {
-            return Err(Error::adapter_failed("video frame decode failed"));
+            return Err(Error::adapter_failed("video frame decode failed").with_details(json!({"position_seconds":position, "diagnostics":media_tool_diagnostics(&output)})));
         }
     }
     Ok(
@@ -2049,5 +2088,263 @@ mod tests {
         assert!(timeline.contains("protected"));
         assert!(timeline.contains("frame_timeout"));
         assert!(ACTIVE.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn playback_samples_never_pass_the_last_frame() {
+        for (duration, last_frame) in [
+            (155.6, 155.4),
+            (0.6, 0.5),
+            (4.0, 3.666_667),
+            (4.0, 3.888_889),
+            (4.0, 3.966_667),
+            (1.0, 0.0),
+            (0.285_714, 0.142_857),
+        ] {
+            let samples = playback_sample_seconds(duration, last_frame)
+                .map(|position| format!("{position:.3}").parse::<f64>().unwrap());
+            assert_eq!(samples[0], 0.0);
+            assert!(samples[1] <= last_frame, "{samples:?} {last_frame}");
+            assert!(samples[2] <= last_frame, "{samples:?} {last_frame}");
+            assert!(samples[2] > last_frame - 0.002, "{samples:?} {last_frame}");
+        }
+    }
+
+    #[test]
+    fn playback_validation_summary_keeps_the_failure_and_the_success_shape() {
+        let passed = json!({"duration_ms":1000.0, "first_middle_last_decode":true});
+        assert_eq!(playback_validation_summary(Ok(passed.clone())), passed);
+        let failed = playback_validation_summary(Err(Error::new(
+            ErrorCode::Timeout,
+            "video seek timed out",
+        )
+        .with_details(json!({"position_seconds":3.7}))));
+        assert_eq!(
+            failed,
+            json!({"error":{"code":"timeout", "message":"video seek timed out", "details":{"position_seconds":3.7}}})
+        );
+    }
+
+    async fn encode_fragmented(path: &Path, fps: u32, frames: u32) {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("testsrc=size=64x64:rate={fps}"))
+            .args(["-frames:v", &frames.to_string(), "-g", &fps.to_string()])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+            ])
+            .args(["-pix_fmt", "yuv420p", "-frag_duration", "1000000"])
+            .args(["-movflags", "frag_keyframe+empty_moov+default_base_moof"])
+            .arg(path)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn playback_validation_accepts_every_frame_rate_and_short_videos() {
+        if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+            eprintln!("SKIPPED playback validation: set QRACER_RECORDING_TESTS=1");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut rejected = Vec::new();
+        for fps in [1, 3, 5, 7, 8, 9, 10, 11, 15, 30] {
+            for frames in [1, 2, 3, 4 * fps] {
+                let partial = temp.path().join(format!("{fps}-{frames}.partial.mp4"));
+                let remuxed = temp.path().join(format!("{fps}-{frames}.mp4"));
+                encode_fragmented(&partial, fps, frames).await;
+                remux_recording_video(&partial, &remuxed).await.unwrap();
+                let duration_ms = u64::from(frames) * 1000 / u64::from(fps);
+                for video in [partial, remuxed] {
+                    if let Err(error) = inspect_recording_video(&video, Some(duration_ms)).await {
+                        rejected.push(format!("{}: {error:?}", video.display()));
+                    }
+                }
+            }
+        }
+        assert!(rejected.is_empty(), "{rejected:#?}");
+    }
+
+    async fn encode_variable_interval(dir: &Path, segments: [(u32, u32); 2]) -> PathBuf {
+        let name = segments
+            .map(|(fps, frames)| format!("{fps}x{frames}"))
+            .join("-");
+        let list = dir.join(format!("{name}.txt"));
+        let mut entries = String::new();
+        for (fps, frames) in segments {
+            let segment = dir.join(format!("{name}.{fps}.mp4"));
+            encode_fragmented(&segment, fps, frames).await;
+            entries += &format!("file '{}'\n", segment.display());
+        }
+        std::fs::write(&list, entries).unwrap();
+        let video = dir.join(format!("{name}.mp4"));
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-nostdin", "-f", "concat", "-safe", "0", "-i",
+            ])
+            .arg(&list)
+            .args(["-c", "copy"])
+            .arg(&video)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        video
+    }
+
+    #[tokio::test]
+    async fn playback_validation_accepts_variable_intervals_and_a_late_start() {
+        if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+            eprintln!("SKIPPED variable interval validation: set QRACER_RECORDING_TESTS=1");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut rejected = Vec::new();
+        for segments in [[(30, 15), (10, 1)], [(10, 1), (30, 15)], [(30, 15), (1, 1)]] {
+            let video = encode_variable_interval(temp.path(), segments).await;
+            let late = video.with_extension("late.mp4");
+            let output = Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-i"])
+                .arg(&video)
+                .args(["-c", "copy", "-output_ts_offset", "5"])
+                .arg(&late)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            for video in [video, late] {
+                if let Err(error) = inspect_recording_video(&video, None).await {
+                    rejected.push(format!("{}: {error:?}", video.display()));
+                }
+            }
+        }
+        assert!(rejected.is_empty(), "{rejected:#?}");
+    }
+
+    async fn record_with(
+        temp: &Path,
+        fps: u32,
+        max_seconds: u64,
+        interfere: impl AsyncFnOnce(&Path),
+    ) -> Value {
+        let source = Arc::new(StallingSource {
+            count: AtomicU64::new(0),
+            frames: u64::MAX,
+        });
+        let params: RecordParams = serde_json::from_value(json!({
+            "session":SessionId::generate(), "action":"start", "fps":fps, "max_seconds":max_seconds
+        }))
+        .unwrap();
+        let first = source.frame().await.unwrap();
+        let dir = temp.join(format!("recordings-{fps}"));
+        let recording = start(
+            source,
+            first,
+            dir.clone(),
+            &params,
+            "test".into(),
+            Permit::take().unwrap(),
+        )
+        .await
+        .unwrap();
+        interfere(&dir).await;
+        tokio::time::sleep(Duration::from_millis(max_seconds * 1000 + 300)).await;
+        let summary = recording.finish().await;
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            written["playback_validation"],
+            summary["playback_validation"]
+        );
+        summary
+    }
+
+    #[tokio::test]
+    async fn recordings_below_and_above_ten_fps_complete_as_review_video() {
+        if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+            eprintln!("SKIPPED low frame rate recording: set QRACER_RECORDING_TESTS=1");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for fps in [1, 3, 5, 8, 9, 10, 15] {
+            let summary = record_with(temp.path(), fps, 1, async |_| {}).await;
+            assert_eq!(summary["state"], "complete", "{summary:#}");
+            assert_eq!(summary["video"], "review.mp4", "{summary:#}");
+            assert_eq!(
+                summary["playback_validation"]["first_middle_last_decode"], true,
+                "{summary:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_recording_keeps_the_decode_failure_in_the_summary() {
+        if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+            eprintln!("SKIPPED undecodable recording: set QRACER_RECORDING_TESTS=1");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let summary = record_with(temp.path(), 10, 3, async |dir| {
+            let partial = dir.join("review.partial.mp4");
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let written = std::fs::read(&partial).unwrap();
+                if let Some(at) = written.windows(4).position(|kind| kind == b"mdat") {
+                    use std::io::{Seek, SeekFrom, Write};
+                    let mut file = OpenOptions::new().write(true).open(&partial).unwrap();
+                    file.seek(SeekFrom::Start(at as u64 + 4)).unwrap();
+                    file.write_all(&[0xff; 64]).unwrap();
+                    return;
+                }
+            }
+            panic!("the encoder wrote no fragment");
+        })
+        .await;
+        assert_eq!(summary["state"], "partial", "{summary:#}");
+        assert_eq!(summary["reason"], "playback_validation_failed");
+        let error = &summary["playback_validation"]["error"];
+        assert_eq!(error["code"], "adapter_failed", "{summary:#}");
+        assert_eq!(error["message"], "video frame decode failed", "{summary:#}");
+        assert_eq!(error["details"]["position_seconds"], 0.0, "{summary:#}");
+        assert!(
+            error["details"]["diagnostics"]["stderr"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{summary:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_finalization_keeps_its_error_in_the_summary() {
+        if std::env::var("QRACER_RECORDING_TESTS").as_deref() != Ok("1") {
+            eprintln!("SKIPPED failed finalization: set QRACER_RECORDING_TESTS=1");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let summary = record_with(temp.path(), 10, 1, async |dir| {
+            std::fs::write(dir.join("review.mp4"), b"occupied").unwrap();
+        })
+        .await;
+        assert_eq!(summary["state"], "partial", "{summary:#}");
+        assert_eq!(summary["reason"], "video_finalization_failed");
+        assert_eq!(
+            summary["diagnostics"]["video_finalization_error"]["code"], "adapter_failed",
+            "{summary:#}"
+        );
     }
 }
