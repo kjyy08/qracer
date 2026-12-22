@@ -36,7 +36,7 @@ Read the three states separately; never merge them into a single "success" in a 
 
 ## Latency and safety aggregation
 
-Timing-instrumented command steps in `steps.jsonl` (`prepare`, `snapshot`, `act`, `wait`, `shot`, `resume`, `tab`, `cleanup`) carry monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/batches), matching the CLI reply identically (including error replies in `error.details.timing_ms`).
+Timing-instrumented command steps in `steps.jsonl` (`prepare`, `snapshot`, `act`, `wait`, `shot`, `resume`, `tab`, `cleanup`) carry monotonic phase durations in `detail.timing_ms` (and monotonic delivery milestones `delivery.*_mono_ms` for `act`/batches), matching the CLI reply identically (including error replies in `error.details.timing_ms`, except when `prepare` fails with `link_lost` after recording its step and builds fresh error details without `timing_ms`).
 
 - **Untimed recorded rows (`unmeasured_steps`):** internal or lifecycle rows that are appended without `detail.timing_ms` — `protect` boundary rows (`protect start`/`end`), internal follow-up `expect`/`effect` rows emitted by `act`, `link` rows, and rollback `cleanup` rows (such as `link_lost` rollback).
 - **Pre-record refusals:** rejections that happen before a step is created — such as `shot` refused during a protected interval (`reason: "protected_interval"`), closed/unknown session errors, or `wait --after` validation refusals — append no `steps.jsonl` row at all.
