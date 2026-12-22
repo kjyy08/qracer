@@ -224,6 +224,35 @@ impl Expectation {
     }
 
     /// Evaluates the condition against a snapshot tree.
+    /// Whether the condition looks for a value on a node whose adapter could
+    /// not tell its value (`platform.value_reliable: false`), or for a text
+    /// field while the tree lacks one that the app holds
+    /// (`platform.text_fields_missing`).
+    pub fn needs_unknown_value(&self, root: &Node) -> bool {
+        let seeks_value = self.find.value.is_some();
+        let seeks_text_field = match self.find.role.as_deref() {
+            Some(role) => role == "textbox",
+            None => seeks_value,
+        };
+        if !seeks_value && !seeks_text_field {
+            return false;
+        }
+        let any_value = Find {
+            value: None,
+            ..self.find.clone()
+        };
+        let mut unknown = false;
+        root.walk(&mut |node| {
+            let Some(platform) = &node.platform else {
+                return;
+            };
+            unknown |=
+                seeks_value && platform["value_reliable"] == false && any_value.matches(node);
+            unknown |= seeks_text_field && platform["text_fields_missing"].as_u64() > Some(0);
+        });
+        unknown
+    }
+
     pub fn evaluate(&self, root: &Node) -> ConditionResult {
         let mut matched = Vec::new();
         let mut satisfying = 0u32;
@@ -275,6 +304,27 @@ mod tests {
             children: vec![],
             ..Node::default()
         }
+    }
+
+    /// Harm if it fails: `wait` for the absence of a text succeeds because
+    /// the adapter could not read the field that still holds it.
+    #[test]
+    fn a_condition_on_a_value_the_adapter_could_not_tell_is_unknown() {
+        let mut root = tree();
+        let field = root.children.last_mut().unwrap();
+        field.platform = Some(serde_json::json!({"value_reliable": false}));
+        let condition = |value: Option<&str>, role: &str| Expectation {
+            find: Find {
+                role: Some(role.into()),
+                value: value.map(str::to_owned),
+                ..Find::default()
+            },
+            state: ExpectState::Absent,
+            count: None,
+        };
+        assert!(condition(Some("QA"), "textbox").needs_unknown_value(&root));
+        assert!(!condition(Some("QA"), "button").needs_unknown_value(&root));
+        assert!(!condition(None, "textbox").needs_unknown_value(&root));
     }
 
     fn tree() -> Node {

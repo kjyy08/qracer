@@ -1,5 +1,5 @@
 //! `run/owned.json`: the processes the daemon's adapters started for open
-//! sessions (never ones they attached to), each with its start time.
+//! sessions, each with its start time.
 //!
 //! A daemon that stops normally cleans its sessions up, which empties the
 //! file. A daemon that was killed leaves entries behind; the next daemon
@@ -18,6 +18,12 @@
 //! after every running process was ended, and a directory named by an entry
 //! whose process still runs is kept for every entry.
 //!
+//! `attached` lists the processes that sessions only attached to but may
+//! leave a state in, such as the macOS adapter's synthetic activation. They
+//! are never ended: their adapter kind is asked to undo that state. The list
+//! is separate from `entries` so that an older daemon, which ends every
+//! entry it reads, does not see them.
+//!
 //! A daemon killed between an adapter starting a process and the daemon
 //! recording it leaves that one process unrecorded.
 
@@ -26,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::registry::AdapterRegistry;
 use qracer_core::adapter::OwnedProcess;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,20 +69,39 @@ pub struct Entry {
 struct Ledger {
     schema_version: u32,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attached: Vec<Attached>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Attached {
+    session: String,
+    kind: String,
+    pid: u32,
+    started: Option<u64>,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            ..Self::default()
+        }
+    }
 }
 
 /// The file of one running daemon. It starts empty: [`recover`] has dealt
 /// with what an earlier daemon left.
 pub struct OwnedLedger {
     path: PathBuf,
-    entries: Mutex<Vec<Entry>>,
+    ledger: Mutex<Ledger>,
 }
 
 impl OwnedLedger {
     pub fn new(path: PathBuf) -> Self {
         OwnedLedger {
             path,
-            entries: Mutex::new(Vec::new()),
+            ledger: Mutex::new(Ledger::new()),
         }
     }
 
@@ -90,9 +116,9 @@ impl OwnedLedger {
         if processes.is_empty() {
             return Ok(());
         }
-        let mut entries = self.entries.lock().expect("owned ledger lock");
+        let mut ledger = self.ledger.lock().expect("owned ledger lock");
         for process in processes {
-            entries.push(Entry {
+            ledger.entries.push(Entry {
                 session: session.to_owned(),
                 adapter: adapter.to_owned(),
                 kind: kind.to_owned(),
@@ -104,7 +130,19 @@ impl OwnedLedger {
                 temp_dirs: process.temp_dirs.clone(),
             });
         }
-        write(&self.path, &entries)
+        write(&self.path, &ledger)
+    }
+
+    /// Records the process that `session` attached to and may leave changed.
+    pub fn add_attached(&self, session: &str, kind: &str, pid: u32) -> io::Result<()> {
+        let mut ledger = self.ledger.lock().expect("owned ledger lock");
+        ledger.attached.push(Attached {
+            session: session.to_owned(),
+            kind: kind.to_owned(),
+            pid,
+            started: sys::started(pid),
+        });
+        write(&self.path, &ledger)
     }
 
     /// Records a process (or, with pid 0, only a directory) of `sandbox`.
@@ -116,8 +154,8 @@ impl OwnedLedger {
         group: bool,
         temp_dirs: Vec<PathBuf>,
     ) -> io::Result<()> {
-        let mut entries = self.entries.lock().expect("owned ledger lock");
-        entries.push(Entry {
+        let mut ledger = self.ledger.lock().expect("owned ledger lock");
+        ledger.entries.push(Entry {
             session: String::new(),
             adapter: String::new(),
             kind: "sandbox".into(),
@@ -128,52 +166,57 @@ impl OwnedLedger {
             group,
             temp_dirs,
         });
-        write(&self.path, &entries)
+        write(&self.path, &ledger)
     }
 
     /// Forgets the entries of `sandbox` with `role`, or all of them.
     pub fn remove_sandbox(&self, sandbox: &str, role: Option<&str>) -> io::Result<()> {
-        let mut entries = self.entries.lock().expect("owned ledger lock");
-        let before = entries.len();
-        entries.retain(|entry| {
+        let mut ledger = self.ledger.lock().expect("owned ledger lock");
+        let before = ledger.entries.len();
+        ledger.entries.retain(|entry| {
             entry.sandbox.as_deref() != Some(sandbox)
                 || role.is_some_and(|role| entry.role.as_deref() != Some(role))
         });
-        if entries.len() == before {
+        if ledger.entries.len() == before {
             return Ok(());
         }
-        write(&self.path, &entries)
+        write(&self.path, &ledger)
     }
 
     /// Forgets the processes of `session` once its cleanup succeeded.
     pub fn remove(&self, session: &str) -> io::Result<()> {
-        let mut entries = self.entries.lock().expect("owned ledger lock");
-        let before = entries.len();
-        entries.retain(|entry| entry.sandbox.is_some() || entry.session != session);
-        if entries.len() == before {
+        let mut ledger = self.ledger.lock().expect("owned ledger lock");
+        let before = ledger.entries.len();
+        let attached = ledger.attached.len();
+        ledger
+            .entries
+            .retain(|entry| entry.sandbox.is_some() || entry.session != session);
+        ledger.attached.retain(|entry| entry.session != session);
+        if ledger.entries.len() == before && ledger.attached.len() == attached {
             return Ok(());
         }
-        write(&self.path, &entries)
+        write(&self.path, &ledger)
     }
 }
 
 /// Replaces the file at once (write a sibling, then rename).
-fn write(path: &Path, entries: &[Entry]) -> io::Result<()> {
-    let ledger = Ledger {
-        schema_version: SCHEMA_VERSION,
-        entries: entries.to_vec(),
-    };
-    let text = serde_json::to_vec_pretty(&ledger).map_err(io::Error::other)?;
+fn write(path: &Path, ledger: &Ledger) -> io::Result<()> {
+    let text = serde_json::to_vec_pretty(ledger).map_err(io::Error::other)?;
     let staged = path.with_extension("json.tmp");
     std::fs::write(&staged, text)?;
     std::fs::rename(&staged, path)
 }
 
 /// The entries in `path`; none if the file does not exist.
+#[cfg(test)]
 pub fn read(path: &Path) -> io::Result<Vec<Entry>> {
+    read_ledger(path).map(|ledger| ledger.entries)
+}
+
+fn read_ledger(path: &Path) -> io::Result<Ledger> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Ledger::new()),
         Err(error) => return Err(error),
     };
     let ledger: Ledger =
@@ -184,7 +227,7 @@ pub fn read(path: &Path) -> io::Result<Vec<Entry>> {
             format!("schema_version {} is not supported", ledger.schema_version),
         ));
     }
-    Ok(ledger.entries)
+    Ok(ledger)
 }
 
 /// What an entry's pid is now.
@@ -198,6 +241,11 @@ enum Now {
     Gone,
     /// The pid belongs to a different process now.
     Reused,
+}
+
+/// Whether `pid` still is the process that was recorded with `started`.
+fn is_same_process(pid: u32, started: Option<u64>) -> bool {
+    started.is_some() && started == sys::started(pid)
 }
 
 fn classify(entry: &Entry) -> Now {
@@ -216,13 +264,16 @@ fn running(entry: &Entry) -> bool {
     }
 }
 
-/// Ends what the entries in `path` left running and empties the file.
+/// Ends what the entries in `path` left running, has `registry` undo what
+/// was left in attached processes and empties the file.
 /// Returns one record per entry for the daemon's status and log.
 /// Directories of entries are removed once every process was dealt with,
 /// so a directory is never pulled from under a process still ending.
-pub async fn recover(path: &Path, sandboxes_dir: &Path) -> Vec<Value> {
-    let entries = match read(path) {
-        Ok(entries) => entries,
+pub async fn recover(path: &Path, sandboxes_dir: &Path, registry: &AdapterRegistry) -> Vec<Value> {
+    let Ledger {
+        entries, attached, ..
+    } = match read_ledger(path) {
+        Ok(ledger) => ledger,
         Err(error) => {
             // Keep the unreadable file for a person to look at.
             let aside = path.with_extension("json.unreadable");
@@ -234,7 +285,7 @@ pub async fn recover(path: &Path, sandboxes_dir: &Path) -> Vec<Value> {
             })];
         }
     };
-    if entries.is_empty() {
+    if entries.is_empty() && attached.is_empty() {
         return Vec::new();
     }
     let mut results = Vec::new();
@@ -277,7 +328,28 @@ pub async fn recover(path: &Path, sandboxes_dir: &Path) -> Vec<Value> {
     for (entry, outcome) in ended.into_iter().chain(settled) {
         results.push(finish(entry, outcome, &held, sandboxes_dir).await);
     }
-    if let Err(error) = write(path, &[]) {
+    for Attached {
+        session,
+        kind,
+        pid,
+        started,
+    } in attached
+    {
+        let (outcome, restored) = if is_same_process(pid, started) {
+            let restored = registry.restore_attached(&kind, pid).await;
+            ("attached_left_running", restored)
+        } else {
+            ("already_gone", None)
+        };
+        results.push(json!({
+            "session": session,
+            "kind": kind,
+            "pid": pid,
+            "outcome": outcome,
+            "restored": restored,
+        }));
+    }
+    if let Err(error) = write(path, &Ledger::new()) {
         tracing::warn!(%error, "cannot empty the owned process record");
     }
     for result in &results {
@@ -618,7 +690,66 @@ mod tests {
         assert_eq!(entries[0].session, "b");
         ledger.remove("b").unwrap();
         assert!(read(&path).unwrap().is_empty());
+        ledger.add_attached("d", "macos", me).unwrap();
+        assert!(read(&path).unwrap().is_empty(), "an entry is ended");
+        assert_eq!(read_ledger(&path).unwrap().attached[0].pid, me);
+        ledger.remove("d").unwrap();
+        assert!(read_ledger(&path).unwrap().attached.is_empty());
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    async fn recover_entries(path: &Path, sandboxes_dir: &Path) -> Vec<Value> {
+        recover(path, sandboxes_dir, &AdapterRegistry::new()).await
+    }
+
+    struct Restoring(Mutex<Vec<u32>>);
+
+    #[async_trait::async_trait]
+    impl crate::registry::AdapterFactory for Restoring {
+        async fn create(
+            &self,
+            _spec: &qracer_core::protocol::AdapterSpec,
+        ) -> qracer_core::Result<std::sync::Arc<dyn qracer_core::adapter::Adapter>> {
+            unreachable!()
+        }
+
+        async fn restore_attached(&self, pid: u32) -> Option<Value> {
+            self.0.lock().unwrap().push(pid);
+            Some(json!({"kind": "synthetic_activation", "ok": true}))
+        }
+    }
+
+    /// Harm if it fails: an app a person works in is ended, or it stays
+    /// activated behind their windows after the daemon was killed.
+    #[tokio::test]
+    async fn what_a_killed_daemon_left_in_an_attached_process_is_undone_without_ending_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.json");
+        let me = std::process::id();
+        let factory = std::sync::Arc::new(Restoring(Mutex::default()));
+        let mut registry = AdapterRegistry::new();
+        registry.register("macos", factory.clone());
+
+        OwnedLedger::new(path.clone())
+            .add_attached("s-1", "macos", me)
+            .unwrap();
+        let recovered = recover(&path, dir.path(), &registry).await;
+        assert_eq!(recovered[0]["outcome"], "attached_left_running");
+        assert_eq!(recovered[0]["restored"]["ok"], true);
+        assert_eq!(*factory.0.lock().unwrap(), [me]);
+        assert!(recover(&path, dir.path(), &registry).await.is_empty());
+
+        let mut reused = Ledger::new();
+        reused.attached.push(Attached {
+            session: "s-2".into(),
+            kind: "macos".into(),
+            pid: me,
+            started: Some(1),
+        });
+        write(&path, &reused).unwrap();
+        let recovered = recover(&path, dir.path(), &registry).await;
+        assert_eq!(recovered[0]["outcome"], "already_gone");
+        assert_eq!(*factory.0.lock().unwrap(), [me], "another process got it");
     }
 
     #[test]
@@ -724,9 +855,13 @@ mod tests {
             reused,
             entry(u32::MAX - 1, Some(1)),
         ];
-        write(&path, &entries).unwrap();
+        let ledger = Ledger {
+            entries,
+            ..Ledger::new()
+        };
+        write(&path, &ledger).unwrap();
 
-        let results = recover(&path, home.path()).await;
+        let results = recover_entries(&path, home.path()).await;
         let outcome = |pid: u32| {
             results
                 .iter()
@@ -744,7 +879,7 @@ mod tests {
         assert!(!profile.exists(), "{results:?}");
         assert!(foreign.path().exists(), "{results:?}");
         assert!(read(&path).unwrap().is_empty());
-        assert!(recover(&path, home.path()).await.is_empty());
+        assert!(recover_entries(&path, home.path()).await.is_empty());
         // SAFETY: plain kill of this test's own child.
         unsafe {
             libc::kill(stranger as i32, libc::SIGKILL);
@@ -788,7 +923,7 @@ mod tests {
         assert_eq!(read(&path).unwrap().len(), 2);
         drop(ledger);
 
-        let results = recover(&path, &sandboxes).await;
+        let results = recover_entries(&path, &sandboxes).await;
         assert!(gone(service), "{results:?}");
         assert!(!run_dir.exists(), "{results:?}");
         assert!(outside.exists(), "{results:?}");
@@ -855,7 +990,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("owned.json");
         std::fs::write(&path, "garbage").unwrap();
-        let results = recover(&path, home.path()).await;
+        let results = recover_entries(&path, home.path()).await;
         assert_eq!(results.len(), 1);
         assert!(results[0]["error"].is_string());
         assert!(!path.exists());

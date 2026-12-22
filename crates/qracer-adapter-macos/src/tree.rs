@@ -396,59 +396,54 @@ pub fn convert(raw: &RawNode) -> Node {
     convert_in(raw, None)
 }
 
-fn without_expanded(mut node: Node) -> Node {
-    if node.region == Some(Region::Menubar) {
-        return node;
+/// Runs `apply` on every node that Flutter draws: those in the group that
+/// fills the window below its title bar.
+pub fn in_flutter_content(node: &mut Node, apply: &mut impl FnMut(&mut Node)) {
+    fn inside(node: &mut Node, apply: &mut impl FnMut(&mut Node)) {
+        if node.region == Some(Region::Menubar) {
+            return;
+        }
+        apply(node);
+        for child in &mut node.children {
+            inside(child, apply);
+        }
     }
-    if node
-        .states
-        .iter()
-        .any(|state| matches!(state.as_str(), "expanded" | "collapsed"))
-    {
+    if node.region == Some(Region::Menubar) {
+        return;
+    }
+    let window = (node.role == "window").then_some(node.bounds);
+    for child in &mut node.children {
+        match window {
+            None => in_flutter_content(child, apply),
+            Some(Some(window))
+                if child.role == "group"
+                    && child.bounds.is_some_and(|b| {
+                        b.x.abs() <= 0.5
+                            && (b.w - window.w).abs() <= 0.5
+                            && (0.0..=128.0).contains(&b.y)
+                            && (b.y + b.h - window.h).abs() <= 0.5
+                    }) =>
+            {
+                inside(child, apply)
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+pub fn without_unreliable_expanded(mut root: Node) -> Node {
+    in_flutter_content(&mut root, &mut |node| {
+        let is_expansion = |state: &str| matches!(state, "expanded" | "collapsed");
+        if !node.states.iter().any(|state| is_expansion(state)) {
+            return;
+        }
         let expanded = node.states.iter().any(|state| state == "expanded");
-        node.states
-            .retain(|state| !matches!(state.as_str(), "expanded" | "collapsed"));
+        node.states.retain(|state| !is_expansion(state));
         let platform = node.platform.get_or_insert_with(|| serde_json::json!({}));
         platform["ax_expanded"] = Value::Bool(expanded);
         platform["expanded_state_reliable"] = Value::Bool(false);
-    }
-    node.children = node.children.into_iter().map(without_expanded).collect();
-    node
-}
-
-pub fn without_unreliable_expanded(mut node: Node) -> Node {
-    if node.region == Some(Region::Menubar) {
-        return node;
-    }
-    if node.role == "window" {
-        if let Some(window) = node.bounds {
-            node.children = node
-                .children
-                .into_iter()
-                .map(|child| {
-                    let content = child.role == "group"
-                        && child.bounds.is_some_and(|b| {
-                            b.x.abs() <= 0.5
-                                && (b.w - window.w).abs() <= 0.5
-                                && (0.0..=128.0).contains(&b.y)
-                                && (b.y + b.h - window.h).abs() <= 0.5
-                        });
-                    if content {
-                        without_expanded(child)
-                    } else {
-                        child
-                    }
-                })
-                .collect();
-        }
-    } else {
-        node.children = node
-            .children
-            .into_iter()
-            .map(without_unreliable_expanded)
-            .collect();
-    }
-    node
+    });
+    root
 }
 
 fn convert_in(raw: &RawNode, origin: Option<(f64, f64)>) -> Node {

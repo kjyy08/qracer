@@ -317,6 +317,11 @@ impl SessionTable {
         {
             tracing::warn!(%error, session = %id, "cannot record the processes this session started");
         }
+        if let (Some(ledger), Some(pid)) = (&self.owned, session.adapter.attached_process().await)
+            && let Err(error) = ledger.add_attached(id.as_str(), &params.adapter.kind, pid)
+        {
+            tracing::warn!(%error, session = %id, "cannot record the process this session attached to");
+        }
         let reply = PrepareReply {
             preflight: Some(preflight),
             session: id.clone(),

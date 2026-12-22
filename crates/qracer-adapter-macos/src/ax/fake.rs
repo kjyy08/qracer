@@ -6,10 +6,24 @@ use std::cell::RefCell;
 
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ACTIVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static OFF_THREAD_WRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How many synthetic activations the app got since the transport was installed.
+pub(crate) fn activations() -> usize {
+    ACTIVATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How a Flutter app rebuilds its accessibility tree: only in a frame.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Semantics {
+    Drawing,
+    WakesOnActivation,
+    NeverWakes,
 }
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
@@ -27,6 +41,9 @@ pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 
 /// Records an input event from any thread when the fake AX transport is active.
 pub(crate) fn record_event(kind: &str) -> bool {
+    if kind == "activation" && active() {
+        ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if with(|s| s.event(kind)).is_some() {
         return true;
     }
@@ -76,6 +93,15 @@ pub(crate) struct State {
     pub typing_target: Option<usize>,
     /// The pause asked for after each typed key.
     pub typing_paces: Vec<std::time::Duration>,
+    pub semantics: Option<Semantics>,
+    /// Window A shows Flutter content: a check box (node 4) and a text field
+    /// (node 5) for which the accessibility tree has this value.
+    pub text_field: Option<String>,
+    /// The tree has a check box, as on an earlier screen, instead of the
+    /// text field.
+    pub lacks_text_field: bool,
+    /// The app keeps its accessibility on when asked to switch it off.
+    pub ignores_accessibility_off: bool,
     minimized: [bool; 2],
     values: HashMap<(usize, String), CFRetained<CFType>>,
 }
@@ -102,6 +128,7 @@ impl State {
             0 => self.windows.clone(),
             1 if !self.shell => vec![3],
             2 => vec![4],
+            3 if self.text_field.is_some() => vec![4, 5],
             3 => vec![5],
             _ => vec![],
         }
@@ -206,7 +233,24 @@ impl State {
             self.values.insert((id, "AXValue".into()), value.clone());
         }
         if id == 0 && (name == "AXManualAccessibility" || name == "AXEnhancedUserInterface") {
-            self.shell = false;
+            let on = value
+                .downcast_ref::<CFBoolean>()
+                .is_none_or(|on| on.as_bool());
+            if !on && self.ignores_accessibility_off {
+                self.values.insert((id, name.into()), flag(true));
+                return Ok(());
+            }
+            self.shell = match self.semantics {
+                None => false,
+                Some(_) if !on => true,
+                Some(Semantics::Drawing) => false,
+                Some(Semantics::WakesOnActivation) => activations() == 0,
+                Some(Semantics::NeverWakes) => true,
+            };
+            // The engine makes the field anew and hands it no value.
+            if !on && let Some(value) = &mut self.text_field {
+                value.clear();
+            }
         }
         self.values.insert((id, name.into()), value);
         if name == "AXValue"
@@ -300,6 +344,8 @@ impl State {
                 match id {
                     0 => "AXApplication",
                     1 | 2 => "AXWindow",
+                    3 if self.text_field.is_some() => "AXGroup",
+                    5 if self.text_field.is_some() && !self.lacks_text_field => "AXTextField",
                     _ => "AXCheckBox",
                 }
                 .into(),
@@ -309,12 +355,16 @@ impl State {
                 match id {
                     1 => "A",
                     2 => "B",
+                    3 if self.text_field.is_some() => "A",
                     _ => "content",
                 }
                 .into()
             })),
             enabled: Some(true),
-            value: AxValue::Text("content".into()),
+            value: AxValue::Text(match &self.text_field {
+                Some(value) if id == 5 => value.clone(),
+                _ => "content".into(),
+            }),
             position: Some((100.0, 100.0)),
             size: Some((800.0, 632.0)),
             actions: if id >= 3 {
@@ -342,6 +392,7 @@ pub(crate) fn install(
     shell: bool,
 ) {
     assert!(!ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst));
+    ACTIVATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
     OFF_THREAD_WRITES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -379,6 +430,10 @@ pub(crate) fn install(
             person_presses_after: None,
             typing_target: None,
             typing_paces: Vec::new(),
+            semantics: None,
+            ignores_accessibility_off: false,
+            text_field: None,
+            lacks_text_field: false,
         });
     });
 }

@@ -46,13 +46,35 @@ pub fn warnings_of(diagnostics: &Value, _session: &SessionId) -> Vec<Warning> {
                 .with_details(note.clone()),
             );
         }
-        if note["stale"] == true {
+        if note.get("text_values_unverified").is_some() {
+            warnings.push(
+                Warning::new(
+                    WarningCode::TextValuesUnverified,
+                    "the values of some text fields were not confirmed to be the app's and were left out, or the tree lacks the fields altogether",
+                )
+                .with_hint("judge the field by `qracer shot`; without the app's capture_endpoint only the field with the accessibility focus is known")
+                .with_details(note.clone()),
+            );
+        }
+        if matches!(
+            note["unproven"].as_str(),
+            Some("accessibility_tree_differs" | "app_semantics_unavailable")
+        ) {
             warnings.push(
                 Warning::new(
                     WarningCode::ObservationStale,
-                    "the window is fully covered and may have stopped drawing; the tree, screenshots and effects may be stale",
+                    "the accessibility tree was not confirmed to show what the app's own semantics hold; it may be from an earlier screen",
                 )
-                .with_hint("retry observation when the window is drawing")
+                .with_hint("snapshot again; if it stays so, judge by `qracer shot`, which shows the app's picture")
+                .with_details(note.clone()),
+            );
+        } else if note["stale"] == true {
+            warnings.push(
+                Warning::new(
+                    WarningCode::ObservationStale,
+                    "the window is fully covered and was not proven to draw a new frame; the tree, screenshots and effects may be stale",
+                )
+                .with_hint("see details.unproven; give the app's capture_endpoint rather than uncovering the window")
                 .with_details(note.clone()),
             );
         }

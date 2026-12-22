@@ -66,7 +66,7 @@ pub fn endpoint(text: &str) -> Result<Url> {
     Ok(url)
 }
 
-struct Rpc {
+pub struct Rpc {
     socket: WebSocketStream<ConnectStream>,
     next: u64,
     vm: bool,
@@ -85,7 +85,12 @@ impl Rpc {
             vm,
         })
     }
-    async fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
         self.next += 1;
         let id = self.next;
         let mut request = json!({"id": id, "method": method, "params": params});
@@ -104,6 +109,34 @@ impl Rpc {
                     "internal capture request could not be sent",
                 )
             })?;
+        loop {
+            let response = self.message(method).await?;
+            if response["id"].as_u64() != Some(id) {
+                continue;
+            }
+            if let Some(error) = response.get("error") {
+                return Err(failed(
+                    "internal_capture_failed",
+                    "target rejected an internal capture request",
+                )
+                .with_details(json!({"reason":"internal_capture_failed", "method":method,
+                            "rpc_code":error["code"], "system_capture_attempted":false})));
+            }
+            return response.get("result").cloned().ok_or_else(|| {
+                failed(
+                    "internal_protocol_invalid",
+                    "internal capture result is absent",
+                )
+            });
+        }
+    }
+
+    /// The next reply or event, whichever comes first.
+    pub async fn next_message(&mut self) -> Result<Value> {
+        self.message("streamNotify").await
+    }
+
+    async fn message(&mut self, method: &str) -> Result<Value> {
         while let Some(message) = self.socket.next().await {
             let message = message.map_err(|_| {
                 failed(
@@ -118,28 +151,11 @@ impl Rpc {
                         "internal capture response exceeds the size limit",
                     ));
                 }
-                let response: Value = serde_json::from_str(&text).map_err(|parse_error| {
+                return serde_json::from_str(&text).map_err(|parse_error| {
                     failed(
                         "internal_protocol_invalid",
                         "internal capture returned invalid JSON",
                     ).with_details(json!({"reason":"internal_protocol_invalid","method":method,"parse_error":parse_error.to_string(),"system_capture_attempted":false}))
-                })?;
-                if response["id"].as_u64() != Some(id) {
-                    continue;
-                }
-                if let Some(error) = response.get("error") {
-                    return Err(failed(
-                        "internal_capture_failed",
-                        "target rejected an internal capture request",
-                    )
-                    .with_details(json!({"reason":"internal_capture_failed", "method":method,
-                            "rpc_code":error["code"], "system_capture_attempted":false})));
-                }
-                return response.get("result").cloned().ok_or_else(|| {
-                    failed(
-                        "internal_protocol_invalid",
-                        "internal capture result is absent",
-                    )
                 });
             }
         }
@@ -148,6 +164,30 @@ impl Rpc {
             "target closed the internal capture connection",
         ))
     }
+}
+
+/// Connects to the Dart VM service at `base` and checks that it runs in `pid`.
+pub async fn connect_vm(pid: i32, base: Url) -> Result<Rpc> {
+    let mut ws = base;
+    ws.set_scheme("ws")
+        .map_err(|_| Error::invalid_args("invalid VM endpoint scheme"))?;
+    let trimmed = ws.path().trim_end_matches('/').to_owned();
+    if trimmed.ends_with("/ws") {
+        if trimmed.len() != ws.path().len() {
+            ws.set_path(&trimmed);
+        }
+    } else {
+        ws.set_path(&format!("{trimmed}/ws"));
+    }
+    let mut rpc = Rpc::open(&ws, true).await?;
+    let vm = rpc.call("getVM", json!({}), None).await?;
+    if vm["type"] != "VM" || vm["pid"].as_i64() != Some(i64::from(pid)) {
+        return Err(failed(
+            "internal_identity_mismatch",
+            "VM service does not belong to the target process",
+        ));
+    }
+    Ok(rpc)
 }
 
 fn image(value: &Value, field: &str, source: &str) -> Result<Image> {
@@ -309,25 +349,7 @@ async fn capture_inner(
             return Ok(Some(result));
         }
     }
-    let mut ws = base;
-    ws.set_scheme("ws")
-        .map_err(|_| Error::invalid_args("invalid VM endpoint scheme"))?;
-    let trimmed = ws.path().trim_end_matches('/').to_owned();
-    if trimmed.ends_with("/ws") {
-        if trimmed.len() != ws.path().len() {
-            ws.set_path(&trimmed);
-        }
-    } else {
-        ws.set_path(&format!("{trimmed}/ws"));
-    }
-    let mut rpc = Rpc::open(&ws, true).await?;
-    let vm = rpc.call("getVM", json!({}), None).await?;
-    if vm["type"] != "VM" || vm["pid"].as_i64() != Some(i64::from(pid)) {
-        return Err(failed(
-            "internal_identity_mismatch",
-            "VM service does not belong to the target process",
-        ));
-    }
+    let mut rpc = connect_vm(pid, base).await?;
     let views = match rpc.call("_flutter.listViews", json!({}), None).await {
         Err(error) if error.details["rpc_code"] == -32601 => return Ok(None),
         other => other?,

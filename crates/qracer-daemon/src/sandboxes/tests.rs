@@ -224,7 +224,12 @@ async fn a_killed_daemon_leaves_its_sandboxes_to_the_next_one() {
             std::thread::sleep(Duration::from_millis(20));
         }
     });
-    let recovered = crate::owned::recover(&f.home.owned_path(), &f.home.sandboxes_dir()).await;
+    let recovered = crate::owned::recover(
+        &f.home.owned_path(),
+        &f.home.sandboxes_dir(),
+        &crate::registry::AdapterRegistry::new(),
+    )
+    .await;
     assert!(!recovered.is_empty());
     let deadline = Instant::now() + Duration::from_secs(5);
     while pids.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
@@ -406,7 +411,12 @@ command = ["/bin/sh", "-c", "echo $$ > \"$0\"; exec /bin/sleep 60", "${workspace
             std::thread::sleep(Duration::from_millis(20));
         }
     });
-    let recovered = crate::owned::recover(&f.home.owned_path(), &f.home.sandboxes_dir()).await;
+    let recovered = crate::owned::recover(
+        &f.home.owned_path(),
+        &f.home.sandboxes_dir(),
+        &crate::registry::AdapterRegistry::new(),
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(pid) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;

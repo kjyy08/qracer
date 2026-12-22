@@ -112,17 +112,26 @@ impl MacosAdapter {
     ) -> Result<Snapshot> {
         let stamp = live.app.stamp;
         Self::check_process(stamp)?;
-        let occlusion = self.check_occlusion(live).await?;
-        let stale = occlusion.stale;
+        // Taken before the proof of drawing: a person's input during it is
+        // later than what the proof shows.
         if self.watch_person(None).await.is_some() {
             self.release_steady_activation(live).await;
         }
         let watched = intervention::with(self.key, |t| t.observation_token());
+        let mut occlusion = self.read_occlusion(live).await?;
+        self.prove_drawing(live, &mut occlusion).await;
+        self.prove_by_rebuilt_tree(live, &mut occlusion).await?;
+        self.note_occlusion(&occlusion);
+        let stale = occlusion.stale();
+        let semantics_before = self.app_semantics(live).await;
         // After a person's input, only a full fresh read shows what they
         // did: nothing cached before it is reused.
         let paused = intervention::with(self.key, |t| t.paused().is_some()).unwrap_or(false);
         if paused {
             live.changes.invalidate();
+            if occlusion.covered {
+                self.release_steady_activation(live).await;
+            }
         }
         let max_nodes = req
             .max_nodes
@@ -266,6 +275,40 @@ impl MacosAdapter {
         if !reads.is_null() {
             self.note(json!({"ax_reads": reads}));
         }
+        let mut root = tree::convert(&root);
+        let mut tree_unproven = false;
+        if live.toolkit == Toolkit::Flutter && !stale && problem.is_none() {
+            let after = self.app_semantics(live).await;
+            let (compared, unproven) = match (&semantics_before, &after) {
+                (Some(before), Some(after)) => {
+                    let complete = cuts.is_empty() && skipped.is_empty();
+                    let compared = crate::semantics::compare(&mut root, before, after, complete);
+                    let differs = compared.tree_differs();
+                    (compared, differs.then_some("accessibility_tree_differs"))
+                }
+                _ => (
+                    crate::semantics::withhold_unfocused_values(&mut root),
+                    occlusion
+                        .needs_app_semantics()
+                        .then_some("app_semantics_unavailable"),
+                ),
+            };
+            if let Some(unproven) = unproven {
+                tree_unproven = true;
+                self.note(json!({
+                    "stale": true,
+                    "unproven": unproven,
+                    "difference": compared.evidence(),
+                    "note": "the accessibility tree was not confirmed to show what the app's own semantics hold; the engine may have rejected an update and kept an earlier screen",
+                }));
+            }
+            if compared.values_unverified > 0 {
+                self.note(json!({
+                    "text_values_unverified": compared.values_unverified,
+                    "note": "Flutter hands a text field's value to the accessibility tree only while the field has the accessibility focus; values not confirmed to be the app's are left out and are in platform.ax_value as the tree has them, and platform.text_fields_missing counts the fields that the tree lacks altogether",
+                }));
+            }
+        }
         // A person's input during the walk voids it as the observation that
         // allows resuming.
         if self.watch_person(None).await.is_some() {
@@ -274,11 +317,13 @@ impl MacosAdapter {
         if let Some(token) = watched {
             let paused = intervention::with(self.key, |t| {
                 // A covered window may not show what the person did.
-                let counted = if occlusion.covered {
-                    t.covered(token, generation);
-                    false
-                } else {
+                let counted = if occlusion.counts_for_resume() && !tree_unproven {
                     t.observed(token, generation)
+                } else {
+                    if !tree_unproven {
+                        t.covered(token, generation);
+                    }
+                    false
                 };
                 t.paused().map(|pause| {
                     json!({
@@ -295,7 +340,6 @@ impl MacosAdapter {
                 self.note(json!({"user_intervention": paused}));
             }
         }
-        let root = tree::convert(&root);
         let root = if live.toolkit == Toolkit::Flutter {
             self.note(json!({"expanded_state_unreliable": true, "source":"macos_ax", "note":"Flutter AXExpanded can remain false after the app expands a node; raw values are in platform.ax_expanded, and expanded/collapsed states are omitted only inside Flutter content"}));
             tree::without_unreliable_expanded(root)

@@ -180,7 +180,7 @@ is diagnostic only and never grants ownership or replaces the lock.
 ### Recovery after a crash
 
 When a prepare starts a process (the macOS adapter launching an app, the web
-adapter launching Chrome; never a process it attached to), the daemon writes
+adapter launching Chrome), the daemon writes
 its pid, its start time (macOS: `proc_pidinfo`, Linux: `/proc/<pid>/stat`,
 Windows: `GetProcessTimes`), whether it leads a process group, and its
 temporary directories to `run/owned.json`. A successful cleanup removes the
@@ -202,6 +202,11 @@ before it listens:
   while its group exists.
 - pid running with another start time: the process is someone else's now
   and is **never** touched (`pid_reused_left_alone`).
+- `attached` lists processes a session only attached to
+  (`Adapter::attached_process`). They are never ended. While the pid still
+  has the recorded start time, the adapter kind undoes what the session left
+  in it (macOS: the synthetic activation of an app that is not in front),
+  reported as `outcome: "attached_left_running"` with `restored`.
 - Temporary directories are removed unless their process could not be
   ended, and only if they are named `qracer-*` directly in the temp
   directory, or are a sandbox directory (named by a sandbox id) directly in
@@ -211,7 +216,7 @@ before it listens:
 
 The file is then emptied, and `daemon status` lists what happened under
 `recovered` (`outcome`: `ended`, `killed`, `already_gone`,
-`pid_reused_left_alone` or `still_running`). An unreadable file is renamed
+`pid_reused_left_alone`, `still_running` or `attached_left_running`). An unreadable file is renamed
 `owned.json.unreadable` and reported there. A daemon killed between an
 adapter starting a process and the daemon recording it leaves that process
 unrecorded. External adapters cannot name processes for this: the daemon
@@ -445,8 +450,10 @@ Snapshot, act, wait, shot and prepare replies carry `warnings`
 (the accessibility tree does not match the window), `tree_shrunk` (40-50% of
 the recent node count of the same scope with almost no new label: a partly
 built tree, reported apart from a collapse; it also carries
-`window_size_changed`, `null` when a size was not observed) or `observation_stale` (a covered
-window may have stopped drawing). An `act` reply adds `semantic_fallback`
+`window_size_changed`, `null` when a size was not observed), `observation_stale` (a covered
+window that was not proven to draw a new frame, or a tree not confirmed by the app's own semantics)
+or `text_values_unverified` (text fields whose value was left out: `platform.value_reliable: false`,
+or that the tree lacks: `platform.text_fields_missing`). An `act` reply adds `semantic_fallback`
 when a `human` request ran as an accessibility action (`reason` is the
 `fallback_reason`). The notes stay in the step's
 `diagnostics` as before. The text output prints them to stderr. The CLI adds

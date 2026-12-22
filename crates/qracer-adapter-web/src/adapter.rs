@@ -2965,6 +2965,7 @@ impl qracer_core::adapter::RecordingSource for WebRecording {
             geometry,
             scale: None,
             occlusion: None,
+            drawn_frame: None,
             received_mono_ms: Some(received_mono_ms),
             captured_mono_ms,
         })

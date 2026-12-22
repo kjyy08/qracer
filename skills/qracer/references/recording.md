@@ -35,7 +35,7 @@ qracer record recover --bundle DIR --out NEW_DIR
 | `fill` | Encoded image | When |
 |---|---|---|
 | `source` | The frame the source delivered for this tick | `status`: `frame`, `unchanged_pixels`, `cached_recent`, `source_idle` |
-| `held` | Reuses the previous tick's frame when that tick was a source frame within the same protection boundary (once a black tick intervenes, `black` until a new source frame) | Ordinary capture gaps: `scheduler_gap` (missed deadline), `frame_timeout`, `timeout` (sampler busy, stream restart), `no_new_frame` |
+| `held` | Reuses the previous tick's frame when that tick was a source frame within the same protection boundary (once a black tick intervenes, `black` until a new source frame) | Ordinary capture gaps: `scheduler_gap` (missed deadline), `frame_timeout`, `timeout` (sampler busy, stream restart), `no_new_frame`, `observation_uncertain` (covered window without a proven frame) |
 | `black` | A fully black frame (RGB 0,0,0) | During protection (`protected`), after protection starts or ends until a new source frame arrives, before the first source frame, window off screen or minimized, black or empty source (`black_frame`, `blank_source`), stream stopped or interrupted, lost permission, unknown source |
 
 - `synthetic_gap: true` means no new source frame was received for that tick. `held` is also a gap. In the summary (`summary.json`, `recording` of `cleanup`), `gap_frames` is the number of gaps, `held_gap_frames` how many of them were filled with the previous frame, and `scheduler_gap_frames` how many missed their deadline.
@@ -43,6 +43,7 @@ qracer record recover --bundle DIR --out NEW_DIR
 - Receiving a frame is not evidence that the app redrew either. Native recording records recent buffers as `cached_recent` and explicitly idle sources as `source_idle`, together with the original capture time and the growing age (`source_age_ms`). Identical pixels are distinguished from missing frames as `unchanged_pixels`. Streams and frames of unknown origin are never reused.
 - web records the request start time as the lower bound of the capture time and the response receipt time as is. Only one request is in flight at a time, and captures taking longer than 500 ms are gaps. The browser frame-swap time may be a future display time, so it is used neither as capture time nor as grounds for protection.
 - On macOS, overlap candidates and large covering candidates are recorded separately in `occlusion`. A complete frame of the bound window is not invalidated merely by an overlapping position.
+- While a Flutter window is fully covered (`occlusion.fully_covered`), qracer keeps the app drawing in place and a tick counts only with a proven frame of the last second (`drawn_frame`, the app's frame number; `--reference macos`). Otherwise the tick is a `held` gap with `status: observation_uncertain`, never a captured frame, and `record start` fails with that reason. Without the app's Dart VM service a covered Flutter window cannot be recorded.
 - Capture does not raise the target and does not include sibling windows, popups, other tabs or the desktop. Native positions are relative to the initial window position and are shown as synthetic information in the review.
 
 ## Timeline events

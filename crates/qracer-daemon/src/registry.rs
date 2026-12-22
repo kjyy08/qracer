@@ -7,11 +7,19 @@ use async_trait::async_trait;
 use qracer_core::adapter::Adapter;
 use qracer_core::protocol::AdapterSpec;
 use qracer_core::{Error, Result};
+use serde_json::Value;
 
 /// Creates an adapter for a session from its spec.
 #[async_trait]
 pub trait AdapterFactory: Send + Sync {
     async fn create(&self, spec: &AdapterSpec) -> Result<Arc<dyn Adapter>>;
+
+    /// Undoes what a session of a killed daemon may have left in `pid`,
+    /// which it had only attached to ([`Adapter::attached_process`]). The
+    /// process itself must stay as it is otherwise. `None`: nothing to undo.
+    async fn restore_attached(&self, _pid: u32) -> Option<Value> {
+        None
+    }
 }
 
 /// A factory that hands out one shared, stateless adapter.
@@ -48,6 +56,10 @@ impl AdapterRegistry {
 
     pub fn contains(&self, kind: &str) -> bool {
         self.factories.contains_key(kind)
+    }
+
+    pub async fn restore_attached(&self, kind: &str, pid: u32) -> Option<Value> {
+        self.factories.get(kind)?.restore_attached(pid).await
     }
 
     pub async fn create(&self, spec: &AdapterSpec) -> Result<Arc<dyn Adapter>> {

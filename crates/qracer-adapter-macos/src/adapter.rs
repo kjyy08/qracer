@@ -54,11 +54,16 @@ mod batch;
 #[cfg(test)]
 #[path = "adapter/batch_tests.rs"]
 mod batch_tests;
+#[path = "adapter/drawing_watch.rs"]
+mod drawing_watch;
 #[cfg(test)]
 #[path = "adapter/entry_tests.rs"]
 mod entry_tests;
 #[path = "occlusion.rs"]
 mod occlusion;
+#[cfg(test)]
+#[path = "adapter/occlusion_tests.rs"]
+mod occlusion_tests;
 #[path = "snapshot.rs"]
 mod snapshot;
 #[path = "adapter/text.rs"]
@@ -97,6 +102,7 @@ struct Live {
     cursor: Option<overlay::Overlay>,
     last_pointer: Option<(f64, f64)>,
     capture: std::sync::Arc<Mutex<capture::CaptureSession>>,
+    frames: tokio::sync::Mutex<crate::frames::FrameSource>,
     /// Drops the session's cached AX reads; code that rebinds or loses the
     /// target window calls `invalidate()` on it.
     changes: ax::watch::ChangeFeed,
@@ -184,6 +190,17 @@ fn tree_problem(
         live.healthy_nodes.observe(root);
     }
     None
+}
+
+/// Whether the tree below `root` shows usable content; `None` when it
+/// cannot be read.
+fn tree_is_open(root: &CFRetained<AXUIElement>, collapsible: bool) -> Option<bool> {
+    let mut budget = Budget::new(PROBE_NODES, PROBE_DEPTH, PROBE_TIME);
+    let walk = ax::walk(root, &mut budget, Scope::Content).ok()?;
+    Some(
+        !(tree::window_content_is_empty(&walk.root)
+            || collapsible && tree::collapse(&walk.root).is_some()),
+    )
 }
 
 fn check_toggleable(element: &AXUIElement, role: Option<&str>, what: &str) -> Step<()> {
@@ -608,7 +625,8 @@ impl MacosAdapter {
         let stamp = live.app.stamp;
         let selector = live.target.window.clone();
         let bound_window_id = live.bound_window_id;
-        let set = ax::run(
+        let collapsible = live.toolkit.tree_can_collapse();
+        let (set, switched_off, emptied) = ax::run(
             self.config.timeout() + LADDER_POLL,
             "switching on the app's accessibility",
             move |_| {
@@ -622,13 +640,19 @@ impl MacosAdapter {
                         .iter()
                         .map(|name| ax::bool_attribute(&app, name).ok().flatten())
                         .collect();
-                    if toggle {
+                    // Flutter answers these writes with an error although it
+                    // applies them, so only reading back tells.
+                    let switched_off = toggle.then(|| {
                         for name in names {
                             let _ = ax::set_attribute(&app, name, CFBoolean::new(false));
                         }
                         std::thread::sleep(LADDER_POLL);
-                    }
-                    Ok(names
+                        names
+                            .iter()
+                            .all(|name| ax::bool_attribute(&app, name) == Ok(Some(false)))
+                    });
+                    let emptied = tree_is_open(&scope, collapsible).map(|open| !open);
+                    let set = names
                         .iter()
                         .zip(originals)
                         .map(|(name, original)| {
@@ -636,7 +660,8 @@ impl MacosAdapter {
                             let now = ax::bool_attribute(&app, name).ok().flatten();
                             ((*name).to_owned(), original, error, now)
                         })
-                        .collect::<Vec<_>>())
+                        .collect::<Vec<_>>();
+                    Ok((set, switched_off, emptied))
                 })
             },
         )
@@ -650,7 +675,6 @@ impl MacosAdapter {
         live.laddered = true;
         let started = Instant::now();
         let mut polls = 0;
-        let collapsible = live.toolkit.tree_can_collapse();
         let opened = loop {
             polls += 1;
             let window = live.target.window.clone();
@@ -670,13 +694,7 @@ impl MacosAdapter {
                         None => app,
                     };
                     window_guard::checked(&root, "probing accessibility content", || Ok(()))?;
-                    let mut budget = Budget::new(PROBE_NODES, PROBE_DEPTH, PROBE_TIME);
-                    Ok(ax::walk(&root, &mut budget, Scope::Content)
-                        .ok()
-                        .map(|walk| {
-                            !(tree::window_content_is_empty(&walk.root)
-                                || collapsible && tree::collapse(&walk.root).is_some())
-                        }))
+                    Ok(tree_is_open(&root, collapsible))
                 },
             )
             .await?
@@ -697,6 +715,8 @@ impl MacosAdapter {
                 })
                 .collect::<Vec<_>>(),
             "toggled": toggle,
+            "switched_off": switched_off,
+            "emptied": emptied,
             "content_opened": opened,
             "waited_ms": started.elapsed().as_millis() as u64,
             "polls": polls,
@@ -864,7 +884,7 @@ impl MacosAdapter {
         let plan = self.entry_plan(req)?;
         Self::check_process(stamp)?;
         let occ_started = Instant::now();
-        let stale = self.check_occlusion(live).await?.stale;
+        let mut occlusion = self.read_occlusion(live).await?;
         let occlusion_ms = occ_started.elapsed().as_millis() as u64;
         let target_window = live
             .bound_window_id
@@ -879,13 +899,20 @@ impl MacosAdapter {
         if let Some(refused) = intervention::with(self.key, |t| t.refuse_act()) {
             refused?;
         }
+        self.wake_covered(live, &occlusion);
         let _invalidate = InvalidateAfter(live.changes);
         let op = req.op;
         let was_steady_flutter =
             live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
         let deliver_started = Instant::now();
         let (mut detail, path, fallback_reason) = self
-            .deliver_entry(live, req, plan, stale, req.observe_effect)
+            .deliver_entry(
+                live,
+                req,
+                plan,
+                occlusion.covered_flutter(),
+                req.observe_effect,
+            )
             .await?;
         let deliver_ms = deliver_started.elapsed().as_millis() as u64;
         let input_class = input_class_of(path, &detail);
@@ -900,9 +927,12 @@ impl MacosAdapter {
             already_steady_flutter,
         );
         let settle_started = Instant::now();
-        if !settle.is_zero() {
-            tokio::time::sleep(settle).await;
-        }
+        tokio::join!(
+            tokio::time::sleep(settle),
+            self.prove_drawing(live, &mut occlusion)
+        );
+        self.note_occlusion(&occlusion);
+        let stale = occlusion.stale();
         let focus_settle_ms = settle_started.elapsed().as_millis() as u64;
         let target_window_after = live
             .bound_window_id
@@ -938,6 +968,9 @@ impl MacosAdapter {
         }
         if stale {
             detail["stale"] = json!(true);
+        }
+        if let Some(frame) = &occlusion.drawn_frame {
+            detail["drawn_frame"] = frame.clone();
         }
         let mut verification = match detail.get("value_after").and_then(Value::as_str) {
             Some(after) if !stale && detail["verified"] == true => Verification {
@@ -979,7 +1012,7 @@ impl MacosAdapter {
         live: &mut Live,
         req: &ActRequest,
         plan: EntryPlan,
-        stale: bool,
+        covered_flutter: bool,
         observe_effect: bool,
     ) -> Result<(Value, InputMode, Option<String>)> {
         let stamp = live.app.stamp;
@@ -1034,7 +1067,7 @@ impl MacosAdapter {
                             value,
                             selector,
                             toolkit,
-                            covered_flutter: stale,
+                            covered_flutter,
                             synthetic_active,
                             tracker: Some(job_tracker),
                             approach: Some(approach),
@@ -1057,7 +1090,7 @@ impl MacosAdapter {
                             scroll,
                             options,
                             toolkit,
-                            covered_flutter: stale,
+                            covered_flutter,
                             synthetic_active,
                             tracker: Some(job_tracker),
                             approach: Some(approach),
@@ -1129,7 +1162,7 @@ impl MacosAdapter {
                         scroll,
                         options,
                         toolkit,
-                        covered_flutter: stale,
+                        covered_flutter,
                         synthetic_active,
                         tracker: Some(job_tracker),
                         approach: None,
@@ -1222,18 +1255,28 @@ impl MacosAdapter {
         Ok((detail, path, fallback_reason))
     }
 
+    /// The app's own debugging endpoint: configured, or advertised in its
+    /// arguments.
+    fn capture_address(live: &Live) -> Result<Option<String>> {
+        Ok(
+            match (
+                &live.target.capture_endpoint,
+                &live.target.capture_endpoint_file,
+            ) {
+                (Some(url), _) => Some(url.clone()),
+                (None, Some(path)) => crate::observation::read_endpoint_file(path)?,
+                (None, None) => {
+                    crate::observation::discover_endpoint(&apps::arguments(live.app.stamp.pid))
+                }
+            },
+        )
+    }
+
     async fn shoot(&self, live: &Live, req: &ShotRequest) -> Result<Shot> {
         let stamp = live.app.stamp;
         Self::check_process(stamp)?;
         self.check_occlusion(live).await?;
-        let endpoint = match (
-            &live.target.capture_endpoint,
-            &live.target.capture_endpoint_file,
-        ) {
-            (Some(url), _) => Some(url.clone()),
-            (None, Some(path)) => crate::observation::read_endpoint_file(path)?,
-            (None, None) => crate::observation::discover_endpoint(&apps::arguments(stamp.pid)),
-        };
+        let endpoint = Self::capture_address(live)?;
         if req.element.is_some() && endpoint.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -2209,6 +2252,9 @@ fn act_sync(
                         &ax::action_names(&el).unwrap_or_default(),
                     ));
                 }
+                if let Some(tracker) = &tracker {
+                    tracker.renew_after_focus();
+                }
                 done(json!({"ax_attribute": "AXFocused"}))
             }
             ActionOp::SetValue => {
@@ -2336,9 +2382,9 @@ fn post_keys(
     if app_frontmost && let Some(tracker) = &tracker {
         tracker.clear_steady();
     }
-    let focused = confirm == TextConfirm::CallerVerifiesFocused
-        || ax::bool_attribute(el, "AXFocused").ok().flatten() == Some(true)
-        || set_focus(el, what)?;
+    let had_focus = confirm == TextConfirm::CallerVerifiesFocused
+        || ax::bool_attribute(el, "AXFocused").ok().flatten() == Some(true);
+    let focused = had_focus || set_focus(el, what)?;
     if op == ActionOp::TypeText
         && input == InputMode::Semantic
         && focused
@@ -2417,11 +2463,15 @@ fn post_keys(
     let already_active = steady && steady_active == activation;
     let activate_now = if already_active { None } else { activation };
     let before = ax::text_attribute(el, "AXValue").ok().flatten();
+    let held = tracker.clone().filter(|_| steady && !had_focus);
     let mut activation_guard = if already_active {
         crate::activation::ActivationGuard::held(activation.unwrap(), tracker)
     } else {
         crate::activation::ActivationGuard::track(activate_now, steady, tracker)?
     };
+    if let Some(held) = held {
+        held.renew_after_focus();
+    }
     let pace = if toolkit.synthetic_activation() {
         KEY_PACE
     } else {
@@ -2696,9 +2746,10 @@ impl Adapter for MacosAdapter {
             cursor: None,
             last_pointer: None,
             capture: Default::default(),
+            frames: Default::default(),
             changes: ax::watch::ChangeFeed::new(self.key),
         };
-        let occlusion = window_guard::prepare_result(
+        let mut occlusion = window_guard::prepare_result(
             self.check_occlusion_for_prepare(&live).await,
             live.app.launched,
             async || {
@@ -2727,9 +2778,15 @@ impl Adapter for MacosAdapter {
         let mut ladder_result = None;
         let ladder = detected.toolkit.ladder();
         if live.occlusion_checked && !ladder.is_empty() {
-            match self.ladder(&mut live, ladder, false, LADDER_LIMIT).await {
+            let toggle = occlusion
+                .as_ref()
+                .is_some_and(occlusion::Occlusion::needs_rebuilt_tree);
+            match self.ladder(&mut live, ladder, toggle, LADDER_LIMIT).await {
                 Ok(result) => {
                     live.ladder_opened = ladder_succeeded(&result);
+                    if let Some(occlusion) = &mut occlusion {
+                        occlusion.accept_rebuilt_tree(&result);
+                    }
                     ladder_result = Some(result);
                 }
                 Err(error) if error.details["reason"] == "window_minimized" => {
@@ -2744,6 +2801,9 @@ impl Adapter for MacosAdapter {
                 }
                 Err(error) => self.note(json!({"accessibility_ladder_failed": error.message})),
             }
+        }
+        if let Some(occlusion) = &occlusion {
+            self.note_occlusion(occlusion);
         }
         let outcome = self.build_prepare_outcome(&live, &detected, watch, reads, ladder_result);
         *slot = Some(live);
@@ -2797,24 +2857,27 @@ impl Adapter for MacosAdapter {
         if !live.cursor_positioned && live.cursor.is_some() {
             self.position_cursor(live).await;
         }
-        self.check_occlusion(live).await?;
+        let mut occlusion = self.read_occlusion(live).await?;
+        self.prove_drawing(live, &mut occlusion).await;
         live.occlusion_checked = true;
         let reads = self.setup_ax_reads(live).await;
         let mut ladder_result = None;
         if plan.run_ladder {
-            let toggle = live.laddered && !plan.toolkit_changed;
+            let toggle = live.laddered && !plan.toolkit_changed || occlusion.needs_rebuilt_tree();
             match self
                 .ladder(live, detected.toolkit.ladder(), toggle, LADDER_LIMIT)
                 .await
             {
                 Ok(result) => {
                     live.ladder_opened = ladder_succeeded(&result);
+                    occlusion.accept_rebuilt_tree(&result);
                     ladder_result = Some(result);
                 }
                 Err(error) if error.details["reason"] == "window_minimized" => return Err(error),
                 Err(error) => self.note(json!({"accessibility_ladder_failed": error.message})),
             }
         }
+        self.note_occlusion(&occlusion);
         let watch = tokio::task::spawn_blocking(guard::coverage)
             .await
             .ok()
@@ -2826,6 +2889,12 @@ impl Adapter for MacosAdapter {
             reads,
             ladder_result,
         )))
+    }
+
+    async fn attached_process(&self) -> Option<u32> {
+        let slot = self.live.lock().await;
+        let live = slot.as_ref().filter(|live| !live.app.launched)?;
+        Some(live.app.stamp.pid as u32)
     }
 
     async fn snapshot(&self, req: SnapshotRequest) -> Result<Snapshot> {
@@ -2908,6 +2977,22 @@ impl Adapter for MacosAdapter {
             window_id: Some(id),
             ..spec
         };
+        let drawing = if live.toolkit.pauses_when_occluded() {
+            Some(
+                drawing_watch::DrawingWatch::start(drawing_watch::Watched {
+                    key: self.key,
+                    window: input::Window {
+                        pid: stamp.pid,
+                        number: id as isize,
+                    },
+                    activation: live.activation.clone(),
+                    address: Self::capture_address(live).unwrap_or(None),
+                })
+                .await,
+            )
+        } else {
+            None
+        };
         let capture = std::sync::Arc::new(Mutex::new(capture::CaptureSession::default()));
         let started = capture.clone();
         tokio::task::spawn_blocking(move || {
@@ -2935,6 +3020,7 @@ impl Adapter for MacosAdapter {
             closed: std::sync::Arc::new(AtomicBool::new(false)),
             adapter_closing: self.closing.clone(),
             capture,
+            drawing,
             stamp,
             window: id,
             sampling: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -3040,6 +3126,7 @@ struct MacosRecording {
     closed: std::sync::Arc<AtomicBool>,
     adapter_closing: std::sync::Arc<AtomicBool>,
     capture: std::sync::Arc<Mutex<capture::CaptureSession>>,
+    drawing: Option<drawing_watch::DrawingWatch>,
     stamp: ProcessStamp,
     window: u32,
     sampling: std::sync::Arc<tokio::sync::Semaphore>,
@@ -3083,7 +3170,7 @@ impl qracer_core::adapter::RecordingSource for MacosRecording {
         let closed = self.closed.clone();
         let adapter_closing = self.adapter_closing.clone();
         let (pid, window) = (self.stamp.pid, self.window);
-        tokio::task::spawn_blocking(move || {
+        let mut frame = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut capture = capture.lock().unwrap();
             if closed.load(Ordering::SeqCst) || adapter_closing.load(Ordering::SeqCst) {
@@ -3095,10 +3182,27 @@ impl qracer_core::adapter::RecordingSource for MacosRecording {
             capture.recording_frame(pid, window)
         })
         .await
-        .map_err(|e| Error::adapter_failed(e.to_string()))?
+        .map_err(|e| Error::adapter_failed(e.to_string()))??;
+        if let Some(drawing) = &self.drawing {
+            let covered = frame.occlusion.is_some_and(|o| o.fully_covered);
+            frame.drawn_frame = drawing.sample(covered).map_err(|unproven| {
+                Error::adapter_failed(
+                    "the recorded window is fully covered and no frame drawn since was observed",
+                )
+                .with_details(json!({
+                    "reason": "observation_uncertain",
+                    "retry": "observe_only",
+                    "unproven": unproven,
+                }))
+            })?;
+        }
+        Ok(frame)
     }
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(drawing) = &self.drawing {
+            drawing.stop();
+        }
         let capture = self.capture.clone();
         tokio::task::spawn_blocking(move || capture.lock().unwrap().close())
             .await

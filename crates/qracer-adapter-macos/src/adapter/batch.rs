@@ -31,11 +31,10 @@ impl MacosAdapter {
             }
         }
         Self::check_process(stamp).map_err(Error::before_dispatch)?;
-        let stale = self
-            .check_occlusion(live)
+        let mut occlusion = self
+            .read_occlusion(live)
             .await
-            .map_err(Error::before_dispatch)?
-            .stale;
+            .map_err(Error::before_dispatch)?;
         let target_window = live
             .bound_window_id
             .or_else(|| live.activation.last_window().map(|w| w.number as u32));
@@ -47,13 +46,14 @@ impl MacosAdapter {
         if let Some(refused) = intervention::with(self.key, |t| t.refuse_act()) {
             refused.map_err(Error::before_dispatch)?;
         }
+        self.wake_covered(live, &occlusion);
         let _invalidate = InvalidateAfter(live.changes);
         let was_steady_flutter =
             live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
         let mut sequence = Sequence {
             adapter: self,
             live,
-            stale,
+            covered_flutter: occlusion.covered_flutter(),
         };
         let run_result = batch::run_sequence(req, &mut sequence).await;
         let count = req.items.len();
@@ -133,9 +133,12 @@ impl MacosAdapter {
             max_class,
             already_steady_flutter,
         );
-        if !settle.is_zero() {
-            tokio::time::sleep(settle).await;
-        }
+        tokio::join!(
+            tokio::time::sleep(settle),
+            self.prove_drawing(live, &mut occlusion)
+        );
+        self.note_occlusion(&occlusion);
+        let stale = occlusion.stale();
         let target_window_after = live
             .bound_window_id
             .or_else(|| live.activation.last_window().map(|w| w.number as u32))
@@ -175,6 +178,9 @@ impl MacosAdapter {
         outcome.detail = json!({"guard": disturbance.evidence});
         if stale {
             outcome.detail["stale"] = json!(true);
+        }
+        if let Some(frame) = &occlusion.drawn_frame {
+            outcome.detail["drawn_frame"] = frame.clone();
         }
         outcome.foreground_switched |= disturbance.front_switched;
         outcome.focus_change_observed = verification.focus_changed;
@@ -220,7 +226,7 @@ fn at_entry(error: Error, index: usize) -> Error {
 struct Sequence<'a> {
     adapter: &'a MacosAdapter,
     live: &'a mut Live,
-    stale: bool,
+    covered_flutter: bool,
 }
 
 #[async_trait]
@@ -236,7 +242,7 @@ impl Deliver for Sequence<'_> {
         let plan = self.adapter.entry_plan(&req)?;
         let (detail, path, fallback_reason) = self
             .adapter
-            .deliver_entry(self.live, &req, plan, self.stale, false)
+            .deliver_entry(self.live, &req, plan, self.covered_flutter, false)
             .await?;
         Ok(Some(ActOutcome {
             input_class: input_class_of(path, &detail),

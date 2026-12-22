@@ -458,6 +458,22 @@ pub fn covers_above(window_id: u32) -> Vec<CGRect> {
         .collect()
 }
 
+/// Whether no part of `frame` is visible on any display.
+pub fn fully_covered(frame: CGRect, covers: &[CGRect]) -> bool {
+    let bounds = |rect: &CGRect| qracer_core::adapter::Bounds {
+        x: rect.origin.x,
+        y: rect.origin.y,
+        w: rect.size.width,
+        h: rect.size.height,
+    };
+    let screens: Vec<_> = display_ids()
+        .into_iter()
+        .map(|id| bounds(&CGDisplayBounds(id)))
+        .collect();
+    let covers: Vec<_> = covers.iter().map(bounds).collect();
+    crate::visibility::visible_area(&bounds(&frame), &screens, &covers) == 0.0
+}
+
 pub fn screens_with_scale() -> Vec<(CGRect, f64)> {
     #[cfg(test)]
     if crate::ax::fake::active() {
@@ -1340,7 +1356,12 @@ impl CaptureSession {
                     possible: overlapping_windows > 0,
                     overlapping_windows,
                     covering_windows,
+                    fully_covered: fully_covered(
+                        frame,
+                        &scene.above.iter().map(|w| w.frame).collect::<Vec<_>>(),
+                    ),
                 }),
+                drawn_frame: None,
                 received_mono_ms,
                 captured_mono_ms,
             })

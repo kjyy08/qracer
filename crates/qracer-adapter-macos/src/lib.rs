@@ -30,12 +30,18 @@ mod ax;
 #[cfg(target_os = "macos")]
 mod capture;
 #[cfg(target_os = "macos")]
+mod frames;
+#[cfg(target_os = "macos")]
 pub mod guard;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
 pub mod overlay;
+#[cfg(target_os = "macos")]
+mod semantics;
 
+#[cfg(target_os = "macos")]
+pub use activation::restore_attached;
 #[cfg(target_os = "macos")]
 pub use adapter::MacosAdapter;
 

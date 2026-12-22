@@ -223,7 +223,7 @@ impl Tracker {
         };
         let Some(generation) = pause.observed else {
             let message = if pause.covered.is_some() {
-                "the latest snapshot does not count because the target window was covered; uncover the target window, take a snapshot, then resume"
+                "the latest snapshot does not count because the target window was covered and no frame drawn since the person's input was proven; see its `observation_stale` warning"
             } else {
                 "a person used the target app after the latest snapshot; take a snapshot, then resume"
             };

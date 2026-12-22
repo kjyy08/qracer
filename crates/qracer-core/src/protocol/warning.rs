@@ -11,6 +11,7 @@ pub enum WarningCode {
     TreeCollapsed,
     TreeShrunk,
     ObservationStale,
+    TextValuesUnverified,
     RequiresUnchecked,
     UnknownFeature,
     UnknownScene,
@@ -23,12 +24,13 @@ pub enum WarningCode {
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 14] = [
+    pub const ALL: [WarningCode; 15] = [
         WarningCode::ScreenRecordingIndicator,
         WarningCode::WindowLayers,
         WarningCode::TreeCollapsed,
         WarningCode::TreeShrunk,
         WarningCode::ObservationStale,
+        WarningCode::TextValuesUnverified,
         WarningCode::RequiresUnchecked,
         WarningCode::UnknownFeature,
         WarningCode::UnknownScene,
@@ -47,6 +49,7 @@ impl WarningCode {
             WarningCode::TreeCollapsed => "tree_collapsed",
             WarningCode::TreeShrunk => "tree_shrunk",
             WarningCode::ObservationStale => "observation_stale",
+            WarningCode::TextValuesUnverified => "text_values_unverified",
             WarningCode::RequiresUnchecked => "requires_unchecked",
             WarningCode::UnknownFeature => "unknown_feature",
             WarningCode::UnknownScene => "unknown_scene",

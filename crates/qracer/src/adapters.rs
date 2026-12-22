@@ -61,6 +61,10 @@ impl AdapterFactory for MacosFactory {
             spec.config.clone(),
         )?))
     }
+
+    async fn restore_attached(&self, pid: u32) -> Option<serde_json::Value> {
+        qracer_adapter_macos::restore_attached(pid).await
+    }
 }
 
 /// One Windows adapter (one target program) per session. The program is

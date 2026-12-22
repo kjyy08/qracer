@@ -619,7 +619,8 @@ notification. Reuse is also off when the app refuses
 one of `AXValueChanged`, `AXTitleChanged`, `AXCreated`,
 `AXUIElementDestroyed`, `AXLayoutChanged` or `AXFocusedUIElementChanged`, for
 fully covered windows of any toolkit (the snapshot notes `window_occluded:
-covered`, or `flutter_frames_may_pause` with `stale: true` for Flutter), while
+covered`, or `flutter_frames_may_pause` with `stale: true` for a Flutter
+window without a proven new frame), while
 a person's input pauses the session, and for a recovery walk; such walks
 read everything into the cache again. The fingerprints an action compares
 follow the same rule (the paused state is read there, not polled).
@@ -665,13 +666,15 @@ action makes (focus, value, selection, AX actions) pass the same gate and
 count as sent, so a stop after a focus change reports `action_dispatched:
 true`. A double click primed for Flutter or Electron releases the button
 when stopped after its priming press. A snapshot that started after the latest such input
-and whose window was not covered counts as the new observation
+and whose window was not covered, or was proven to draw (`drawn_frame`),
+counts as the new observation
 (`notes[].user_intervention.counts_for_resume`); `resume` then ends the
 pause; it fails like any request when the app quit or its pid was reused.
-When the only snapshot after that input had its window covered, the
+When the only snapshot after that input had its window covered without such
+proof, the
 `resume_needs_snapshot` refusal and `user_intervention_paused` say so in
 `details.latest_snapshot: {generation, counts_for_resume: false, basis:
-"window_covered"}`: uncover the window before the next snapshot.
+"window_covered"}`.
 The daemon refuses screenshot points (`sN:x,y`) taken before a person's
 input or a resume with `shot_stale`. The pause never advances the generation. A session owns a ScreenCaptureKit stream
 only after an explicitly permitted system shot. Cleanup blocks new requests,
@@ -1058,9 +1061,34 @@ and Electron handlers. Native application behavior still needs separate
 validation; a confirmed toolkit-specific side effect must be refused at
 that boundary rather than treating all minimized siblings as unsafe.
 
-A fully covered Flutter window can stop updating its frames and AX tree.
-The adapter records `observation_stale` when the computed visible area is
-zero. Targeted actions send their sequence once under the toolkit's existing
+macOS reports a fully covered app as hidden
+(`NSApplicationDidChangeOcclusionStateNotification`), and a Flutter app then
+stops scheduling frames, which also freezes its AX tree. When the computed
+visible area is zero, the adapter asks the app for a frame
+(`SchedulerBinding.scheduleFrame` over the Dart VM service) and accepts only a
+`Flutter.Frame` event of the target's isolate whose `startTime` is not before
+the request; views of several isolates leave the target's unknown. If none
+comes within 300 ms, it posts the synthetic activation, on which the engine
+resumes a window that is ordered in, and asks once more. The activation is
+held like the one of an action and withdrawn at cleanup; the window is not
+moved or ordered. Without a VM service, snapshots switch the AX attributes off
+and on and accept a tree only if the attributes read back as off, the tree was
+then empty and it filled after they read back as on. The result is
+`drawn_frame` in the notes and in `detail`; without it the adapter records
+`observation_stale` with `unproven`. Actions are proven after the input was
+sent. A visible window is neither asked for frames nor activated.
+With a VM service every Flutter snapshot is compared with
+`ext.flutter.debugDumpSemanticsTreeInTraversalOrder`, read before and after the
+tree: a lasting label missing from the tree, or a text the app does not hold,
+makes the observation stale (`accessibility_tree_differs`), and a text field
+keeps its value only if it equals the app's to the character (otherwise
+`platform.value_reliable: false`, `platform.ax_value`). Lasting text fields that
+the tree lacks are counted in `platform.text_fields_missing` on the group around
+the content; a condition that such a field could meet stays unverified. After the adapter set
+`AXFocused` on a field of a background Flutter window, it withdraws the held
+activation until the app's `AXFrontmost` is false and posts it again: the
+resignation drops the AutoFill offer that AppKit would show about 300 ms later
+in a child window, which orders the target window to the front. Targeted actions send their sequence once under the toolkit's existing
 activation policy. Background Flutter double-clicks send two `clickCount = 0`
 down/up pairs without a priming extra down or a prepended keying click.
 A static AX result or repeated capture does not establish a successful action.
@@ -1158,8 +1186,9 @@ subtrees, CDP images, mismatched aspect ratios and ambiguous native windows
 keep renderer coordinates with no mapping. Element cropping remains
 unavailable. The web adapter keeps its own CDP viewport coordinates.
 A native session with several windows must name an explicit renderer ID;
-otherwise renderer/window association is refused. An engine screenshot can
-still be stale; existing `observation_stale` warnings remain meaningful.
+otherwise renderer/window association is refused. A shot of a covered Flutter
+window is taken after a proven frame; without one it carries
+`observation_stale`.
 
 Without an available advertised internal pixel capability, the default shot
 fails `unsupported` / `pixels_unavailable`; AX observation remains available.

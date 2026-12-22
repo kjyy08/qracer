@@ -1226,6 +1226,13 @@ pub trait Adapter: Send + Sync {
         .with_details(serde_json::json!({"reason": "no_owned_native_process"})))
     }
 
+    /// The process this session only attached to, if it may leave a state in
+    /// it that has to be undone when the daemon dies without cleaning up. The
+    /// daemon records it like [`PrepareOutcome::owned`] but never ends it.
+    async fn attached_process(&self) -> Option<u32> {
+        None
+    }
+
     fn routes_shot_points_by_window_id(&self) -> bool {
         false
     }
@@ -1280,6 +1287,8 @@ pub struct RecordingFrame {
     pub geometry: Option<Bounds>,
     pub scale: Option<f64>,
     pub occlusion: Option<RecordingOcclusion>,
+    /// For a fully covered window: the app's frame that shows it still draws.
+    pub drawn_frame: Option<u64>,
     pub received_mono_ms: Option<u64>,
     pub captured_mono_ms: Option<u64>,
 }
@@ -1289,6 +1298,7 @@ pub struct RecordingOcclusion {
     pub possible: bool,
     pub overlapping_windows: usize,
     pub covering_windows: usize,
+    pub fully_covered: bool,
 }
 
 pub fn monotonic_ms() -> u64 {

@@ -583,7 +583,7 @@ struct Observed {
 impl Observed {
     fn condition_readable(&self, expectation: &Expectation) -> bool {
         self.usable
-            && (self.tree_available
+            && (self.tree_available && !expectation.needs_unknown_value(&self.root)
                 || (expectation.count.is_none()
                     && expectation.state != ExpectState::Absent
                     && expectation.evaluate(&self.root).met))
@@ -1244,7 +1244,7 @@ mod permission_tests {
         assert_eq!(warnings[1]["code"], "observation_stale");
         assert_eq!(
             warnings[1]["hint"],
-            "retry observation when the window is drawing"
+            "see details.unproven; give the app's capture_endpoint rather than uncovering the window"
         );
         let shot = table
             .shot(ShotParams {
@@ -1588,6 +1588,28 @@ mod v2_tests {
                     "truncated" => snapshot.truncated = true,
                     "stale" => note["stale"] = json!(true),
                     "collapsed" => note["tree_collapsed"] = json!("synthetic"),
+                    "unknown_value" => {
+                        snapshot.root.platform = Some(json!({"value_reliable": false}));
+                    }
+                    "missing_field" => {
+                        snapshot.root = Node {
+                            element: 1,
+                            role: "window".into(),
+                            children: vec![Node {
+                                element: 2,
+                                role: "group".into(),
+                                platform: Some(json!({"text_fields_missing": 1})),
+                                children: vec![Node {
+                                    element: 3,
+                                    role: "checkbox".into(),
+                                    ..Node::default()
+                                }],
+                                ..Node::default()
+                            }],
+                            ..Node::default()
+                        };
+                        note["text_values_unverified"] = json!(1);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1667,6 +1689,60 @@ mod v2_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Harm if it fails: a text that the screen still shows counts as gone
+    /// because the adapter could not tell the field's value.
+    #[tokio::test]
+    async fn a_wait_on_a_value_the_adapter_could_not_tell_stays_unverified() {
+        let adapter = Arc::new(ObservationAdapter::new("unknown_value", usize::MAX));
+        let f = fixture_with_adapter(json!("demo"), adapter).await;
+        let wait = |pair: &'static str| {
+            f.table.wait(WaitParams {
+                after: None,
+                session: f.session.clone(),
+                expect: Expectation::from_pairs(&[pair, "state=absent"]).unwrap(),
+                within_ms: 300,
+                scene: None,
+            })
+        };
+        let unknown = wait("value=phantom").await.unwrap_err();
+        assert_eq!(unknown.details["reason"], "observation_uncertain");
+        assert_eq!(unknown.details["condition_status"], "unverified");
+        assert!(wait("name=phantom").await.unwrap().condition.is_met());
+    }
+
+    /// Harm if it fails: a text field that the app still shows counts as gone
+    /// because the accessibility tree lacks it.
+    #[tokio::test]
+    async fn a_wait_on_a_text_field_the_tree_lacks_stays_unverified() {
+        let adapter = Arc::new(ObservationAdapter::new("missing_field", usize::MAX));
+        let f = fixture_with_adapter(json!("demo"), adapter).await;
+        let wait = |pairs: &'static [&'static str]| {
+            f.table.wait(WaitParams {
+                after: None,
+                session: f.session.clone(),
+                expect: Expectation::from_pairs(pairs).unwrap(),
+                within_ms: 300,
+                scene: None,
+            })
+        };
+        for pairs in [
+            &["role=textbox", "value=QA 입력", "state=absent"][..],
+            &["role=textbox", "state=absent"],
+            &["value=QA 입력", "state=absent"],
+        ] {
+            let unknown = wait(pairs).await.unwrap_err();
+            assert_eq!(unknown.details["reason"], "observation_uncertain");
+            assert_eq!(unknown.details["condition_status"], "unverified");
+        }
+        for pairs in [
+            &["name=phantom", "state=absent"][..],
+            &["role=button", "value=QA 입력", "state=absent"],
+            &["role=checkbox"],
+        ] {
+            assert!(wait(pairs).await.unwrap().condition.is_met(), "{pairs:?}");
+        }
     }
 
     #[tokio::test]

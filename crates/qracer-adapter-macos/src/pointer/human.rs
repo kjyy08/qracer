@@ -159,7 +159,7 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
             }
             let (ax_focus, set_focus_guard) =
                 if clicked.is_some() && job.toolkit == Toolkit::Flutter {
-                    focus_flutter_after_click(world, &el, job.pid, what)?
+                    focus_flutter_after_click(world, &el, job, what)?
                 } else {
                     (false, None)
                 };
@@ -276,7 +276,7 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
             }
             let (ax_focus, set_focus_guard) =
                 if clicked.is_some() && job.toolkit == Toolkit::Flutter {
-                    focus_flutter_after_click(world, &el, job.pid, what)?
+                    focus_flutter_after_click(world, &el, job, what)?
                 } else {
                     (false, None)
                 };
@@ -339,9 +339,10 @@ const AX_FOCUS_NOTE: &str = "Flutter reports a field's text and selection to acc
 fn focus_flutter_after_click(
     world: &World,
     el: &CFRetained<AXUIElement>,
-    pid: i32,
+    job: &HumanJob,
     what: &str,
 ) -> Step<(bool, Option<Value>)> {
+    let pid = job.pid;
     let win_id = window_of(el, what).ok().and_then(|w| ax::window_id(&w));
     let front_before = world.frontmost_pid();
     let before_focus = guard::read_live_for_target(front_before, front_before, pid, win_id);
@@ -350,6 +351,9 @@ fn focus_flutter_after_click(
     let after_focus = guard::read_live_for_target(front_after, front_after, pid, win_id);
     let diag =
         focused_now.then(|| policy::set_focus_guard_diagnostic(pid, &before_focus, &after_focus));
+    if focused_now && let Some(tracker) = &job.tracker {
+        tracker.renew_after_focus();
+    }
     Ok((focused_now, diag))
 }
 

@@ -52,6 +52,7 @@ impl Harness {
             cursor: None,
             last_pointer: None,
             capture: Default::default(),
+            frames: Default::default(),
             changes: ax::watch::ChangeFeed::new(key),
         });
         Self {
@@ -81,7 +82,7 @@ impl Harness {
             })
             .await
     }
-    async fn snapshot(&self) -> Result<Snapshot> {
+    pub(super) async fn snapshot(&self) -> Result<Snapshot> {
         self.adapter
             .snapshot(SnapshotRequest {
                 session: self.context.clone(),
@@ -939,7 +940,7 @@ async fn a_window_control_and_what_is_under_it_are_always_read_from_the_app() {
     assert!(Harness::titles(&second).contains(&"rebuilt".to_owned()));
 }
 
-fn person_owner(event: &crate::intervention::UserEvent) -> crate::intervention::Owner {
+pub(super) fn person_owner(event: &crate::intervention::UserEvent) -> crate::intervention::Owner {
     match event.window {
         Some(0x7fff_fff0) => crate::intervention::Owner::Pid(std::process::id() as i32),
         _ => crate::intervention::Owner::Unknown,
@@ -1001,12 +1002,12 @@ async fn a_pause_ends_only_by_resume_after_a_snapshot_that_followed_the_persons_
 
 impl Harness {
     /// Every note since the last call.
-    fn notes(&self) -> Vec<Value> {
+    pub(super) fn notes(&self) -> Vec<Value> {
         let notes = self.adapter.take_diagnostics().unwrap_or_default();
         notes["notes"].as_array().cloned().unwrap_or_default()
     }
 
-    fn press(&self) {
+    pub(super) fn press(&self) {
         crate::guard::test_input::push(
             crate::intervention::UserInput::Press,
             (1.0, 1.0),

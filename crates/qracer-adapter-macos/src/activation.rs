@@ -3,6 +3,10 @@ use qracer_core::Result;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const FOCUS_HANDLED: Duration = Duration::from_millis(80);
+const RESIGN_LIMIT: Duration = Duration::from_millis(500);
+const RESTORE_AX_TIMEOUT: f32 = 0.5;
+const RESIGN_POLL: Duration = Duration::from_millis(10);
 pub const ACTIVATION_SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Default)]
@@ -96,6 +100,68 @@ impl ActivationTracker {
         };
         Self::pause_after_post(fake);
         Ok(true)
+    }
+
+    /// Makes a covered app draw again. An app that draws already ignores the
+    /// repeated activation; the first one is held like an action's.
+    pub fn wake(&self, window: Window) -> Result<bool> {
+        let fake = {
+            let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if state.closed {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            let fake = state.fake;
+            #[cfg(not(test))]
+            let fake = false;
+            Self::post_wake(fake, window)?;
+            if state.steady.is_none() {
+                state.steady = Some(window);
+                state.last_window = Some(window);
+                state.activations += 1;
+                state.needs_restore = true;
+            }
+            fake
+        };
+        Self::pause_after_post(fake);
+        Ok(true)
+    }
+
+    /// Withdraws the held activation for a moment. A field that gets the
+    /// accessibility focus makes AppKit offer AutoFill about 300 ms later, in a
+    /// child window that lifts its parent above other apps
+    /// (`-[NSAutoFillHeuristicController viewDidBecomeFirstResponder:]`); an
+    /// app that resigns in between drops the offer. Resigning before the app
+    /// handled the focus has no effect, and AppKit skips a resignation that is
+    /// still queued when the next activation arrives, hence the waits.
+    pub fn renew_after_focus(&self) -> bool {
+        let Some(window) = self.steady() else {
+            return false;
+        };
+        #[cfg(test)]
+        if self.is_fake() {
+            self.release_steady(None);
+            return self.activate(window, true).unwrap_or(false);
+        }
+        std::thread::sleep(FOCUS_HANDLED);
+        self.release_steady(None);
+        let app = crate::ax::application(window.pid);
+        let deadline = std::time::Instant::now() + RESIGN_LIMIT;
+        while crate::ax::bool_attribute(&app, "AXFrontmost") == Ok(Some(true))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(RESIGN_POLL);
+        }
+        self.activate(window, true).unwrap_or(false)
+    }
+
+    fn post_wake(fake: bool, window: Window) -> Result<()> {
+        let _ = fake;
+        #[cfg(test)]
+        if fake && crate::ax::fake::record_event("activation") {
+            return Ok(());
+        }
+        input::synthetic_wake_post(window)
     }
 
     /// Deactivates `window` once if still active/pending restore and not frontmost.
@@ -217,6 +283,43 @@ impl ActivationTracker {
         state.needs_restore = last_window.is_some() && (activations > 0 || steady.is_some());
         state.closed = false;
     }
+}
+
+/// Withdraws the synthetic activation that a session of a killed daemon left
+/// in `pid`: an app that believes itself active although it is not in front.
+/// `None` when the app is not in that state.
+pub async fn restore_attached(pid: u32) -> Option<serde_json::Value> {
+    let pid = i32::try_from(pid).ok()?;
+    tokio::task::spawn_blocking(move || {
+        let app = crate::ax::application(pid);
+        // The daemon answers nobody until this is done.
+        // SAFETY: a valid element; the timeout is in seconds.
+        unsafe { app.set_messaging_timeout(RESTORE_AX_TIMEOUT) };
+        let believes_active = || crate::ax::bool_attribute(&app, "AXFrontmost") == Ok(Some(true));
+        if crate::guard::frontmost_now() == Some(pid) || !believes_active() {
+            return None;
+        }
+        let windows = crate::ax::elements_attribute(&app, "AXWindows").unwrap_or_default();
+        let window = Window {
+            pid,
+            number: windows
+                .iter()
+                .find_map(|window| crate::ax::window_id(window))
+                .unwrap_or_default() as isize,
+        };
+        let posted = input::synthetic_activation_post(window, false).is_ok();
+        let deadline = std::time::Instant::now() + RESIGN_LIMIT;
+        while believes_active() && std::time::Instant::now() < deadline {
+            std::thread::sleep(RESIGN_POLL);
+        }
+        Some(serde_json::json!({
+            "kind": "synthetic_activation",
+            "state": "inactive",
+            "ok": posted && !believes_active(),
+        }))
+    })
+    .await
+    .ok()?
 }
 
 pub struct ActivationGuard {

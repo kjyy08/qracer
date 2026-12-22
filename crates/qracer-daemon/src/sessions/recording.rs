@@ -236,7 +236,13 @@ fn exceeds_size_limit(path: &Path, max_bytes: u64) -> bool {
         .unwrap_or(false)
 }
 
-const HELD_GAP_STATUSES: &[&str] = &["scheduler_gap", "frame_timeout", "timeout", "no_new_frame"];
+const HELD_GAP_STATUSES: &[&str] = &[
+    "scheduler_gap",
+    "frame_timeout",
+    "timeout",
+    "no_new_frame",
+    "observation_uncertain",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameFill {
@@ -834,6 +840,7 @@ async fn start(
             let mut geometry = None;
             let mut scale = None;
             let mut occlusion = None;
+            let mut drawn_frame = None;
             let mut source_error_code = None;
             let mut source_received_at_ms = None;
             let mut source_captured_at_ms = None;
@@ -866,6 +873,7 @@ async fn start(
                         });
                         scale = frame.scale;
                         occlusion = frame.occlusion;
+                        drawn_frame = frame.drawn_frame;
                         source_received_at_ms = frame
                             .received_mono_ms
                             .map(|at| at.saturating_sub(monotonic_start_ms));
@@ -922,7 +930,7 @@ async fn start(
             if fill == FrameFill::Held {
                 held_gaps += 1;
             }
-            let event = json!({"kind":"frame", "pts_ms":frames * 1000 / u64::from(fps), "sequence":sequence, "status":status, "source_age_ms":age_ms, "source_received_at_ms":source_received_at_ms, "source_captured_at_ms":source_captured_at_ms, "source_dimensions":source_dimensions, "geometry":geometry, "scale":scale, "occlusion":occlusion, "source_error_code":source_error_code, "synthetic_gap":gap, "fill":fill.as_str()});
+            let event = json!({"kind":"frame", "pts_ms":frames * 1000 / u64::from(fps), "sequence":sequence, "status":status, "source_age_ms":age_ms, "source_received_at_ms":source_received_at_ms, "source_captured_at_ms":source_captured_at_ms, "source_dimensions":source_dimensions, "geometry":geometry, "scale":scale, "occlusion":occlusion, "drawn_frame":drawn_frame, "source_error_code":source_error_code, "synthetic_gap":gap, "fill":fill.as_str()});
             if append(&events, event, started).is_err() {
                 state = "partial";
                 reason = "timeline_io";
@@ -1427,6 +1435,17 @@ mod tests {
         assert!(held.png.is_empty());
     }
 
+    /// Harm if it fails: the picture blinks black each time another window
+    /// covers the recorded one, or the unproven tick counts as captured.
+    #[test]
+    fn a_covered_window_without_a_proven_frame_is_a_held_gap() {
+        let mut held = held_grey();
+        assert_eq!(
+            held.fill("observation_uncertain", false, true),
+            FrameFill::Held
+        );
+    }
+
     #[test]
     fn gaps_before_the_first_source_frame_stay_black() {
         let mut held = HeldFrame::default();
@@ -1719,6 +1738,7 @@ mod tests {
                 geometry: None,
                 scale: None,
                 occlusion: None,
+                drawn_frame: None,
                 received_mono_ms: Some(qracer_core::adapter::monotonic_ms()),
                 captured_mono_ms: Some(self.received),
             })
@@ -1755,6 +1775,7 @@ mod tests {
                 geometry: None,
                 scale: None,
                 occlusion: None,
+                drawn_frame: None,
                 received_mono_ms: Some(received),
                 captured_mono_ms: Some(received),
             };
@@ -1825,7 +1846,9 @@ mod tests {
                     possible: seq == 1 || seq == 2,
                     overlapping_windows: usize::from(seq == 1 || seq == 2),
                     covering_windows: 0,
+                    fully_covered: false,
                 }),
+                drawn_frame: None,
                 received_mono_ms: Some(qracer_core::adapter::monotonic_ms()),
                 captured_mono_ms: Some(qracer_core::adapter::monotonic_ms()),
             })
@@ -1908,6 +1931,7 @@ mod tests {
                 geometry: None,
                 scale: None,
                 occlusion: None,
+                drawn_frame: None,
                 received_mono_ms: Some(now),
                 captured_mono_ms: Some(now),
             })
@@ -2030,6 +2054,7 @@ mod tests {
                 geometry: None,
                 scale: None,
                 occlusion: None,
+                drawn_frame: None,
                 received_mono_ms: Some(qracer_core::adapter::monotonic_ms()),
                 captured_mono_ms: Some(qracer_core::adapter::monotonic_ms()),
             })

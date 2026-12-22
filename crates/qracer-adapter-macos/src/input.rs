@@ -85,8 +85,16 @@ fn flipped(at: (f64, f64), main_height: f64) -> (f64, f64) {
     (at.0, main_height - at.1)
 }
 
+fn main_height() -> f64 {
+    #[cfg(test)]
+    if let Some(height) = tests::MAIN_HEIGHT.get() {
+        return height;
+    }
+    CGDisplayBounds(CGMainDisplayID()).size.height
+}
+
 fn location(at: (f64, f64)) -> NSPoint {
-    let (x, y) = flipped(at, CGDisplayBounds(CGMainDisplayID()).size.height);
+    let (x, y) = flipped(at, main_height());
     NSPoint::new(x, y)
 }
 
@@ -102,19 +110,39 @@ fn pointer_event(
         | NSEventType::LeftMouseDragged => 1.0,
         _ => 0.0,
     };
-    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        kind,
-        location(at),
-        NSEventModifierFlags(delivery_flags(modifier_flags()) as usize),
-        uptime(),
-        window.number,
-        None,
-        0,
-        clicks,
-        pressure,
-    )
-    .ok_or_else(|| failed("a pointer event"))?;
-    event.CGEvent().ok_or_else(|| failed("a pointer event"))
+    event_at(at, |location| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            location,
+            NSEventModifierFlags(delivery_flags(modifier_flags()) as usize),
+            uptime(),
+            window.number,
+            None,
+            0,
+            clicks,
+            pressure,
+        )?
+        .CGEvent()
+    })
+    .ok_or_else(|| failed("a pointer event"))
+}
+
+/// The event that `make` creates for `at`. AppKit converts the point with the
+/// height of the main display it last heard of, which may be another one
+/// after a display changed, as a process without an event loop hears nothing.
+/// The event is then made anew: `CGEventSetLocation` drops its window point,
+/// without which the target app ignores the click.
+fn event_at(
+    at: (f64, f64),
+    make: impl Fn(NSPoint) -> Option<Retained<CGEvent>>,
+) -> Option<Retained<CGEvent>> {
+    let point = location(at);
+    let event = make(point)?;
+    let off = CGEvent::location(Some(&event)).y - at.1;
+    if off.abs() < 0.5 {
+        return Some(event);
+    }
+    make(NSPoint::new(point.x, point.y + off))
 }
 
 struct Recorded {
@@ -389,23 +417,24 @@ pub fn mouse_moved(window: Window, at: (f64, f64)) -> Result<()> {
 /// Returns `Ok(true)` if AppKit produced a `CGEvent` and it was posted, or
 /// `Ok(false)` if AppKit declined `CGEvent` conversion.
 pub fn mouse_entered(window: Window, at: (f64, f64)) -> Result<bool> {
-    // SAFETY: `userData` is null and all other arguments are plain value types.
-    let Some(event) = (unsafe {
-        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
-            NSEventType::MouseEntered,
-            location(at),
-            NSEventModifierFlags(delivery_flags(modifier_flags()) as usize),
-            uptime(),
-            window.number,
-            None,
-            0,
-            0,
-            std::ptr::null_mut(),
-        )
-    }) else {
-        return Ok(false);
-    };
-    let Some(cg) = event.CGEvent() else {
+    let entered = event_at(at, |location| {
+        // SAFETY: `userData` is null and all other arguments are plain value types.
+        let event = unsafe {
+            NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+                NSEventType::MouseEntered,
+                location,
+                NSEventModifierFlags(delivery_flags(modifier_flags()) as usize),
+                uptime(),
+                window.number,
+                None,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        event?.CGEvent()
+    });
+    let Some(cg) = entered else {
         return Ok(false);
     };
     post(window, &cg, Some(at))?;
@@ -688,8 +717,26 @@ pub fn synthetic_activation_post(window: Window, active: bool) -> Result<()> {
     if crate::ax::fake::with(|s| s.event("activation")).is_some() {
         return Ok(());
     }
+    let event = activation_event(window, active)?;
+    if active {
+        post_to_pid_recorded(window.pid, &event, None, false)?;
+    } else {
+        send(window.pid, &event, None, false);
+    }
+    Ok(())
+}
+
+/// The activation that makes a covered app draw again. It carries no input,
+/// so it also goes to an app whose session a person's input paused.
+pub fn synthetic_wake_post(window: Window) -> Result<()> {
+    let event = activation_event(window, true)?;
+    send(window.pid, &event, None, false);
+    Ok(())
+}
+
+fn activation_event(window: Window, active: bool) -> Result<objc2::rc::Retained<CGEvent>> {
     let subtype = if active { 1 } else { 2 };
-    let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+    NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
         NSEventType::AppKitDefined,
         NSPoint::new(0.0, 0.0),
         NSEventModifierFlags::empty(),
@@ -700,16 +747,8 @@ pub fn synthetic_activation_post(window: Window, active: bool) -> Result<()> {
         0,
         0,
     )
-    .ok_or_else(|| failed("an activation event"))?;
-    let event = event
-        .CGEvent()
-        .ok_or_else(|| failed("an activation event"))?;
-    if active {
-        post_to_pid_recorded(window.pid, &event, None, false)?;
-    } else {
-        send(window.pid, &event, None, false);
-    }
-    Ok(())
+    .and_then(|event| event.CGEvent())
+    .ok_or_else(|| failed("an activation event"))
 }
 
 pub fn synthetic_activation_pause() {
@@ -958,6 +997,7 @@ pub(crate) mod tests {
 
     thread_local! {
         static TRANSPORT: std::cell::RefCell<Option<Transport>> = const { std::cell::RefCell::new(None) };
+        pub(super) static MAIN_HEIGHT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     }
 
     pub(crate) struct TestTransport {
@@ -1330,6 +1370,21 @@ pub(crate) mod tests {
         for main in [800.0, 1080.0, 1440.0] {
             let (x, y) = flipped((50.0, 100.0), main);
             assert_eq!(flipped((x, y), main), (50.0, 100.0));
+        }
+    }
+
+    /// Harm if it fails: after a display was plugged in or resized, every
+    /// click of the running daemon misses by the difference in height.
+    #[test]
+    fn a_pointer_event_lands_on_its_point_after_the_main_display_changed() {
+        let window = Window { pid: 1, number: 1 };
+        for changed_by in [0.0, 89.0, -89.0] {
+            let height = CGDisplayBounds(CGMainDisplayID()).size.height;
+            MAIN_HEIGHT.set(Some(height + changed_by));
+            let event = pointer_event(NSEventType::LeftMouseDown, window, (503.0, 391.0), 1);
+            MAIN_HEIGHT.set(None);
+            let at = CGEvent::location(Some(&event.unwrap()));
+            assert_eq!((at.x, at.y), (503.0, 391.0), "changed by {changed_by}");
         }
     }
 
