@@ -417,6 +417,44 @@ async fn entry_failed_internal_capture_is_not_replaced_by_system_pixels() {
     task.await.unwrap();
 }
 
+/// Harm if it fails: a caller whose `shot --ref` is refused on an app-internal
+/// capture gets no way forward and repeats the refused request.
+#[tokio::test]
+async fn entry_internal_capture_crop_refusal_points_to_a_full_shot() {
+    let f = Harness::new(Some(1), None, false).await;
+    f.adapter
+        .live
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .target
+        .capture_endpoint = Some("http://127.0.0.1:9/qracer-test/".into());
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("crop.png");
+    let error = f
+        .adapter
+        .screenshot(qracer_core::adapter::ShotRequest {
+            session: f.context.clone(),
+            state: Value::Null,
+            element: Some(4),
+            dest: dest.clone(),
+            allow_system_capture: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(error.details["reason"], "internal_crop_unavailable");
+    assert_eq!(error.details["system_capture_attempted"], false);
+    assert!(
+        error.details["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("without --ref")),
+        "{error:?}"
+    );
+    assert!(!dest.exists());
+}
+
 #[tokio::test]
 async fn entry_act_sync_uses_actual_window_before_dispatch() {
     let f = Harness::new(Some(1), None, false).await;

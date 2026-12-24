@@ -1282,9 +1282,12 @@ impl MacosAdapter {
                 ErrorCode::Unsupported,
                 "app-internal images use renderer coordinates; element cropping is unavailable",
             )
-            .with_details(
-                json!({"reason":"internal_crop_unavailable", "system_capture_attempted":false}),
-            ));
+            .with_details(json!({
+                "reason": "internal_crop_unavailable",
+                "system_capture_attempted": false,
+                "hint": "take the shot without --ref for the whole app-internal image, and read \
+                         the element's frame from the latest snapshot",
+            })));
         }
         if endpoint.is_some() {
             let pid = stamp.pid;
