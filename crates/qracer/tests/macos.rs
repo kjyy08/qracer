@@ -346,12 +346,13 @@ fn has_value(node: &Value, role: &str, value: &str) -> bool {
 }
 
 /// A user config with a macos adapter that shows the fixture's window. The
-/// daemon runs with OBJC_DEBUG_MISSING_POOLS, so every object autoreleased
-/// without a pool is reported in its log (see [`assert_no_missing_pools`]).
+/// daemon runs with OBJC_DEBUG_MISSING_POOLS, passed on by `[daemon]
+/// inherit_env`, so every object autoreleased without a pool is reported in
+/// its log (see [`assert_no_missing_pools`]).
 fn home_with_adapter() -> TestHome {
     let home = TestHome::new().with_env("OBJC_DEBUG_MISSING_POOLS", "YES");
     home.user_config(
-        "schema_version = 1\n[adapters.mac]\nkind = \"macos\"\nhidden = false\ntimeout_ms = 15000\n",
+        "schema_version = 1\n[daemon]\ninherit_env = [\"OBJC_DEBUG_MISSING_POOLS\"]\n[adapters.mac]\nkind = \"macos\"\nhidden = false\ntimeout_ms = 15000\n",
     );
     home
 }

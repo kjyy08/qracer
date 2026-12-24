@@ -2104,3 +2104,143 @@ fn cli_json_and_steps_jsonl_match_across_normal_error_tab_batch_and_protected() 
         by_op("cleanup", 0)["detail"]["timing_ms"]
     );
 }
+
+/// The environment of process `pid` as `NAME=value` text: `/proc` on
+/// Linux, `ps -E` (arguments, then the environment) on macOS.
+#[cfg(unix)]
+fn process_environment(pid: u32) -> String {
+    if cfg!(target_os = "linux") {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        return String::from_utf8_lossy(&raw).replace('\0', "\n");
+    }
+    let output = std::process::Command::new("ps")
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Starts the daemon with `daemon serve --detach` and returns its pid.
+#[cfg(unix)]
+fn start_detached(home: &TestHome) -> u32 {
+    let output = home
+        .std_command()
+        .args(["daemon", "serve", "--detach"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let pid = home.daemon_pid();
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            || home.ok(&["daemon", "status"])["running"] == true
+        ),
+        "the daemon did not start:\n{}",
+        home.daemon_log()
+    );
+    pid.or_else(|| home.daemon_pid()).expect("daemon pid")
+}
+
+/// Harm if it fails: the daemon carries a variable of whoever started it
+/// (a host's process-tree marker, a token), so a tool that ends every
+/// process holding that marker ends the shared daemon and its sessions.
+#[cfg(unix)]
+#[test]
+fn the_daemon_does_not_inherit_unlisted_caller_variables() {
+    let home = TestHome::new()
+        .with_env("UNLISTED_CALLER_MARKER", "1515")
+        .with_env("LC_CTYPE", "C");
+    let pid = start_detached(&home);
+    let environment = process_environment(pid);
+    assert!(
+        !environment.contains("UNLISTED_CALLER_MARKER="),
+        "{environment}"
+    );
+    for kept in [
+        "QRACER_HOME=",
+        "QRACER_DAEMON_IDLE_SECS=",
+        "PATH=",
+        "LC_CTYPE=C",
+    ] {
+        assert!(environment.contains(kept), "{kept} missing: {environment}");
+    }
+    assert_eq!(home.ok(&["daemon", "stop"])["stopped"], true);
+}
+
+/// Harm if it fails: a user who needs a variable in the daemon (an agent
+/// socket, a proxy) has no way to pass it on.
+#[cfg(unix)]
+#[test]
+fn daemon_inherit_env_in_the_user_config_reaches_the_daemon() {
+    let home = TestHome::new()
+        .with_env("UNLISTED_CALLER_MARKER", "1515")
+        .with_env("MY_TOOL_SOCKET", "/tmp/tool.sock")
+        .with_env("OTHER_UNLISTED_VAR", "x");
+    home.user_config(
+        "schema_version = 1\n[daemon]\ninherit_env = [\"UNLISTED_CALLER_MARKER\", \"MY_TOOL_*\"]\n",
+    );
+    let pid = start_detached(&home);
+    let environment = process_environment(pid);
+    assert!(
+        environment.contains("UNLISTED_CALLER_MARKER=1515"),
+        "{environment}"
+    );
+    assert!(
+        environment.contains("MY_TOOL_SOCKET=/tmp/tool.sock"),
+        "{environment}"
+    );
+    assert!(
+        !environment.contains("OTHER_UNLISTED_VAR="),
+        "{environment}"
+    );
+    assert_eq!(home.ok(&["daemon", "stop"])["stopped"], true);
+}
+
+/// Harm if it fails: a broken user config keeps the daemon from starting,
+/// so even `daemon status` and `daemon stop` stop working.
+#[cfg(unix)]
+#[test]
+fn a_broken_user_config_still_starts_the_daemon_with_the_built_in_list() {
+    let home = TestHome::new().with_env("UNLISTED_CALLER_MARKER", "1515");
+    home.user_config("schema_version = 1\n[daemon]\ninherit_env = [\"*\"]\n");
+    let pid = start_detached(&home);
+    let environment = process_environment(pid);
+    assert!(environment.contains("PATH="), "{environment}");
+    assert!(
+        !environment.contains("UNLISTED_CALLER_MARKER="),
+        "{environment}"
+    );
+    assert_eq!(home.ok(&["daemon", "stop"])["stopped"], true);
+    assert!(wait_until(Duration::from_secs(5), || !pid_alive(pid)));
+}
+
+/// Harm if it fails: with a home whose socket path is too long, the client
+/// and the daemon compute the socket from different temp directories and
+/// the client never reaches the daemon it started.
+#[cfg(unix)]
+#[test]
+fn a_long_home_reaches_its_daemon_with_a_custom_tmpdir() {
+    let relative = format!("state-{}", "x".repeat(110));
+    let home = TestHome::relative(&relative);
+    let tmp = home.path().join("t");
+    qracer_daemon::private::create_dir_all(&tmp).unwrap();
+    let home = home.with_env("TMPDIR", tmp.to_str().unwrap());
+    let session = home.prepare_fake("demo");
+    let sockets: Vec<PathBuf> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|dir| dir.file_name().to_string_lossy().starts_with("qracer-"))
+        .flat_map(|dir| std::fs::read_dir(dir.path()).unwrap().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .collect();
+    assert_eq!(
+        sockets.len(),
+        1,
+        "the daemon's socket is not under {}",
+        tmp.display()
+    );
+    assert_eq!(home.ok(&["daemon", "status"])["running"], true);
+    home.ok(&["cleanup", "--session", &session]);
+    assert_eq!(home.ok(&["daemon", "stop"])["stopped"], true);
+}

@@ -221,7 +221,13 @@ with `details.step`, `details.reason` and `details.rolled_back`.
 Programs never run through a shell. Their environment is cleared and
 rebuilt: the platform's base variables, then `[isolation] inherit_env`,
 then the isolation variables (when `apply_isolation`, the default), then
-the command's `env`. The working directory (`cwd`) is relative to the
+the command's `env`. `inherit_env` takes values from the daemon's
+environment, which holds only allowlisted variables of the command that
+started the daemon: the built-in names (`PATH`, `HOME`, `LANG`, `LC_*`,
+`TMPDIR` and others, see `docs/protocol.md`), `[daemon] inherit_env` of the
+user config, and the `inherit_env` names of the profiles trusted when the
+daemon started. A profile trusted while the daemon runs gets its other
+names after `qracer daemon stop`. The working directory (`cwd`) is relative to the
 workspace and defaults to it.
 Output goes to `logs/<step>.log`; a log is opened only as a regular file
 in a real `logs/` directory and never through a link (Unix

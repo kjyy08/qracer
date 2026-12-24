@@ -108,7 +108,16 @@ the user with mode 0700, and that the peer of the socket runs as the same uid.
 
 1. A command connects. If nothing listens, it starts `qracer daemon serve`
    detached (`setsid`, stdin closed, stdout/stderr to the log) and retries
-   with backoff for up to 10 s. Concurrent starts are resolved by the lock:
+   with backoff for up to 10 s. The daemon's environment is cleared and
+   holds only the command's variables that the allowlist names, values
+   unchanged, plus `QRACER_HOME`: the platform's built-in names (Unix
+   `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `XDG_RUNTIME_DIR`, `LANG`,
+   `LANGUAGE`, `LC_*`, `TZ`, `QRACER_*`; Linux also the `XDG_*` folders and
+   the display variables; Windows its system and profile variables), the
+   user config's `[daemon] inherit_env` and the `[isolation] inherit_env`
+   of every trusted profile. A user config or profile that cannot be read
+   adds nothing; the daemon still starts. `TMPDIR` and `XDG_RUNTIME_DIR`
+   keep the socket path of a long home the same for both sides. Concurrent starts are resolved by the lock:
    a second daemon finds the lock taken and exits. On Windows the daemon is
    a detached process that inherits exactly its three stdio handles
    (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), never the command's own stdout and

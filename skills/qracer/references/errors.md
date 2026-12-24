@@ -46,3 +46,12 @@ qracer daemon stop     # clean up sessions, seal bundles, then exit
 
 - The daemon starts on its own with the first command and shuts down after 15 minutes without sessions (change with `QRACER_DAEMON_IDLE_SECS`). It does not shut down while sessions are open.
 - `QRACER_HOME` changes the state folder (defaults: macOS `~/Library/Application Support/qracer`, Windows `%LOCALAPPDATA%\qracer`, Linux `$XDG_STATE_HOME/qracer`).
+- The daemon gets only allowlisted variables from the command that starts it, with their values: `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `XDG_RUNTIME_DIR`, `LANG`, `LANGUAGE`, `LC_*`, `TZ` and `QRACER_*` (Linux adds the `XDG_*` folders, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY` and `DBUS_SESSION_BUS_ADDRESS`; Windows has its own list of system and profile variables). Every other variable, such as a terminal's or a host tool's, stays out of the daemon and of what it starts (browsers, apps). Name more with `[daemon] inherit_env` in `$QRACER_HOME/config.toml` (names, or prefixes ending in `*`); the `[isolation] inherit_env` names of trusted profiles are added too. A changed list takes effect when the daemon starts again (`qracer daemon stop`).
+
+```toml
+# $QRACER_HOME/config.toml
+schema_version = 1
+
+[daemon]
+inherit_env = ["SSH_AUTH_SOCK", "HTTPS_PROXY", "NO_PROXY"]
+```

@@ -621,3 +621,32 @@ fn a_clean_warm_that_waited_stores_its_result_under_the_current_inputs() {
     );
     home.ok(&["sandbox", "down", again["id"].as_str().unwrap()]);
 }
+
+const INHERITING: &str = r#"schema_version = 1
+platforms = ["macos", "linux"]
+adapter = "fake"
+
+[isolation]
+inherit_env = ["PATH", "LC_ALL", "PROFILE_DECLARED_VAR"]
+
+[services.api]
+command = ["/bin/sh", "-c", "echo \"got=$PROFILE_DECLARED_VAR\"; exec /bin/sleep 60"]
+"#;
+
+/// Harm if it fails: a trusted profile names a variable its services need
+/// in `[isolation] inherit_env`, and the daemon that starts them no longer
+/// has it, so the service runs without it.
+#[test]
+fn a_trusted_profile_inherit_env_reaches_its_programs() {
+    let home = TestHome::new().with_env("PROFILE_DECLARED_VAR", "yes");
+    let workspace = trusted_with(&home, INHERITING);
+    let up = home.ok(&["sandbox", "up", "app", "--workspace", s(&workspace)]);
+    let id = up["id"].as_str().unwrap().to_owned();
+    let logs = home.ok(&["sandbox", "logs", &id, "--service", "api"]);
+    assert_eq!(logs["logs"][0]["text"], "got=yes");
+    assert!(
+        up["warnings"].as_array().is_none_or(Vec::is_empty),
+        "{up:#}"
+    );
+    home.ok(&["sandbox", "down", &id]);
+}

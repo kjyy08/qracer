@@ -6,12 +6,16 @@ use std::io;
 use std::process::{Command, Stdio};
 
 #[cfg(not(windows))]
+use crate::daemon_env::allowed_names;
+#[cfg(not(windows))]
 use crate::home::HOME_ENV;
 use crate::home::Home;
 
 /// Starts `<current exe> daemon serve` detached from the caller: its own
-/// session (Unix `setsid`) or a detached process (Windows), stdin closed and
-/// stdout/stderr appended to `$QRACER_HOME/logs/daemon.log`.
+/// session (Unix `setsid`) or a detached process (Windows), stdin closed,
+/// stdout/stderr appended to `$QRACER_HOME/logs/daemon.log`, and only the
+/// caller's variables the allowlist (`daemon_env::allowed_names`) names,
+/// plus `QRACER_HOME`.
 pub fn spawn_detached(home: &Home) -> io::Result<u32> {
     home.ensure_dirs()?;
     let log = OpenOptions::new()
@@ -27,6 +31,8 @@ pub fn spawn_detached(home: &Home) -> io::Result<u32> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["daemon", "serve"])
+            .env_clear()
+            .envs(allowed_names(home).filter(std::env::vars_os()))
             .env(HOME_ENV, home.root())
             .current_dir(home.root())
             .stdin(Stdio::null())
@@ -78,6 +84,7 @@ mod windows {
         STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
 
+    use crate::daemon_env::allowed_names;
     use crate::home::{HOME_ENV, Home};
 
     fn wide(text: &OsStr) -> Vec<u16> {
@@ -92,10 +99,12 @@ mod windows {
         }
     }
 
-    /// The caller's environment with `QRACER_HOME` set, as a Unicode
-    /// environment block sorted by name without case.
+    /// The caller's variables the allowlist names, with `QRACER_HOME` set,
+    /// as a Unicode environment block sorted by name without case.
     fn environment(home: &Home) -> Vec<u16> {
-        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = allowed_names(home)
+            .filter(std::env::vars_os())
+            .into_iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case(HOME_ENV))
             .collect();
         vars.push((HOME_ENV.into(), home.root().as_os_str().to_owned()));

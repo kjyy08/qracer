@@ -4,6 +4,7 @@
 #[cfg(any(windows, test))]
 mod acl;
 pub mod client;
+mod daemon_env;
 pub mod frame;
 pub mod home;
 mod lifecycle;
