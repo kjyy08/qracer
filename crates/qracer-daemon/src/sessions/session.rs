@@ -61,6 +61,7 @@ use tokio::sync::Mutex as AsyncMutex;
 #[cfg(test)]
 use qracer_adapter_macos::diagnostics::warnings_of;
 
+use crate::lifecycle::PreviousDaemon;
 use crate::owned::OwnedLedger;
 use crate::registry::AdapterRegistry;
 
@@ -681,6 +682,7 @@ pub struct SessionTable {
     closed: Mutex<HashMap<SessionId, CleanupEntry>>,
     /// Where processes started by prepare are recorded for crash recovery.
     owned: Option<std::sync::Arc<OwnedLedger>>,
+    previous_daemon: Option<PreviousDaemon>,
 }
 
 fn changed(before: Option<&Node>, after: Option<&Node>) -> Option<bool> {
@@ -929,6 +931,15 @@ fn not_found(id: &SessionId) -> Error {
         ErrorCode::SessionNotFound,
         format!("no open session {id}; it may have been cleaned up or the daemon restarted"),
     )
+}
+
+/// `not_found` for a session this daemon never had, naming the daemon before
+/// it when that one ended without recording a stop.
+fn not_found_after(id: &SessionId, previous: Option<&PreviousDaemon>) -> Error {
+    match previous {
+        Some(previous) => not_found(id).with_details(json!({"previous_daemon": previous})),
+        None => not_found(id),
+    }
 }
 
 #[cfg(all(test, unix))]

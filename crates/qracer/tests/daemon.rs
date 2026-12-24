@@ -1658,6 +1658,37 @@ fn lifecycle_killed_daemon_is_reported_on_restart() {
     );
 }
 
+/// Harm if it fails: after a killed daemon, a caller whose session vanished
+/// cannot tell it from a mistyped id and keeps retrying the dead session.
+#[test]
+fn session_not_found_names_the_previous_daemon_only_after_an_unclean_exit() {
+    let fresh = TestHome::new();
+    let error = fresh.fails(&["snapshot", "--session", "01ABC"], 1, "session_not_found");
+    assert!(
+        error["details"].get("previous_daemon").is_none(),
+        "{error:#}"
+    );
+
+    let home = TestHome::new();
+    let lost = home.prepare_fake("demo");
+    let previous = lifecycle_state(&home);
+    let pid = home.kill_daemon();
+    let error = home.fails(&["snapshot", "--session", &lost], 1, "session_not_found");
+    let detail = &error["details"]["previous_daemon"];
+    assert_eq!(detail["exit"], "unclean", "{error:#}");
+    assert_eq!(detail["pid"], pid);
+    assert_eq!(detail["started_at"], previous["started_at"]);
+    assert_eq!(detail["version"], previous["version"]);
+
+    let kept = home.prepare_fake("demo");
+    home.ok(&["daemon", "stop"]);
+    let error = home.fails(&["snapshot", "--session", &kept], 1, "session_not_found");
+    assert!(
+        error["details"].get("previous_daemon").is_none(),
+        "{error:#}"
+    );
+}
+
 #[test]
 fn lifecycle_missing_corrupt_and_older_state_do_not_block_startup() {
     let legacy = serde_json::to_vec(&json!({

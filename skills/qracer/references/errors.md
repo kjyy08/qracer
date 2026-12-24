@@ -25,7 +25,7 @@ Exit codes: 0 success, 1 execution failure (adapter error, unmet condition), 2 u
 |---|---|
 | `invalid_args` | Fix the arguments. Read `details.reason` |
 | `map_invalid` | Fix the file:line entries in `details.errors[]` |
-| `session_not_found` | The session was cleaned up or the daemon restarted. Start from `prepare` |
+| `session_not_found` | The session was cleaned up or the daemon restarted. Start from `prepare`. `details.previous_daemon` (`pid`, `version`, `started_at`, `exit: "unclean"`) means the daemon that held it ended without recording a stop: the session and its unsealed bundle are lost, so report that instead of retrying |
 | `stale_ref` | Take a full `snapshot` (`shot` again for coordinates); do **not** use `snapshot --diff` right after `stale_ref`, `element_gone`, `document_replaced`, or `partial_action`. **Loop-break exception:** if `details.reason` is `resume_needs_snapshot` with `details.latest_snapshot.basis: "window_covered"`, stop repeating `snapshot`; no new frame of the covered window was proven: attach again with the app's `capture_endpoint` if it was missing, otherwise report `unverified`; do not ask the user to uncover the window. If `details.reason` is `app_exited`, `pid_reused` or `target_exited`, start a new session |
 | `unsupported` | The action is not available for that adapter or target. Use another path and report it as unsupported |
 | `permission_denied` | A permission (`details.permission`, `details.executable`) or a protected interval (`protected_interval`). qracer does not open permission dialogs. After the user grants it in System Settings, restart the daemon with `qracer daemon stop` |

@@ -349,6 +349,7 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
     let daemon = Arc::new(Daemon {
         sessions: SessionTable::new(registry, home.evidence_dir())
             .with_version(options.version.clone())
+            .with_previous_daemon(lifecycle.previous_unclean())
             .with_owned(Arc::clone(&owned)),
         sandboxes: SandboxTable::new(home.clone()).with_owned(owned),
         recovered,

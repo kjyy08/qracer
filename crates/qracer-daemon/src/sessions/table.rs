@@ -9,7 +9,15 @@ impl SessionTable {
             open: Mutex::new(HashMap::new()),
             closed: Mutex::new(HashMap::new()),
             owned: None,
+            previous_daemon: None,
         }
+    }
+
+    /// Names the daemon before this one in `session_not_found` replies for
+    /// sessions this daemon never had, when that daemon ended uncleanly.
+    pub(crate) fn with_previous_daemon(mut self, previous: Option<PreviousDaemon>) -> Self {
+        self.previous_daemon = previous;
+        self
     }
 
     /// Records processes that adapters start in `ledger` (shared with the
@@ -34,7 +42,10 @@ impl SessionTable {
             .expect("session table lock")
             .get(id)
             .cloned()
-            .ok_or_else(|| not_found(id))
+            .ok_or_else(|| {
+                let known = self.closed.lock().expect("closed lock").contains_key(id);
+                not_found_after(id, self.previous_daemon.as_ref().filter(|_| !known))
+            })
     }
 
     pub async fn status(&self) -> Vec<SessionStatus> {

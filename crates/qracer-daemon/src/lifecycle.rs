@@ -29,6 +29,17 @@ pub(crate) struct Lifecycle {
     open_sessions_at_exit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     panic_location: Option<String>,
+    #[serde(skip)]
+    previous_unclean: Option<PreviousDaemon>,
+}
+
+/// The daemon that ran before this one and ended without recording a stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviousDaemon {
+    pub pid: u32,
+    pub version: String,
+    pub started_at: String,
+    pub exit: &'static str,
 }
 
 fn schema_version() -> u32 {
@@ -37,6 +48,7 @@ fn schema_version() -> u32 {
 
 impl Lifecycle {
     pub(crate) fn start(home: &Home, version: &str) -> Self {
+        let mut previous_unclean = None;
         match read_state(&home.daemon_state_path()) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(previous)
@@ -52,6 +64,12 @@ impl Lifecycle {
                             previous_parent_pid = ?previous.parent_pid,
                             "previous_daemon_unclean_exit"
                         );
+                        previous_unclean = Some(PreviousDaemon {
+                            pid: previous.pid,
+                            version: previous.version,
+                            started_at: previous.started_at,
+                            exit: "unclean",
+                        });
                     }
                 }
                 _ => tracing::warn!(
@@ -75,6 +93,7 @@ impl Lifecycle {
             exit_reason: None,
             open_sessions_at_exit: None,
             panic_location: None,
+            previous_unclean,
         };
         state.persist(home);
         state
@@ -125,6 +144,10 @@ impl LifecycleGuard {
         }
     }
 
+    pub(crate) fn previous_unclean(&self) -> Option<PreviousDaemon> {
+        self.lifecycle.previous_unclean.clone()
+    }
+
     pub(crate) fn stop(&mut self, reason: &str, open_sessions: usize) {
         if self.stopped {
             return;
@@ -165,6 +188,7 @@ pub(crate) fn record_panic(home: &Home, version: &str, location: &str) {
             exit_reason: None,
             open_sessions_at_exit: None,
             panic_location: None,
+            previous_unclean: None,
         });
     state.state = "stopped".into();
     state.ended_at = Some(jiff::Timestamp::now().to_string());
