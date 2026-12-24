@@ -754,9 +754,9 @@ impl MacosAdapter {
         let selector = live.target.window.clone();
         let bound_window_id = live.bound_window_id;
         let aim = human.then(|| (req.op, req.value.clone()));
-        let semantics = match req.target {
-            ActTarget::Element { .. } if !moves => self.app_semantics_geometry(live).await,
-            _ => None,
+        let semantics = match follows_app_geometry(req.op, req.target, moves) {
+            true => self.app_semantics_geometry(live).await,
+            false => None,
         };
         let position = ax::run(
             self.config.timeout(),
@@ -2047,6 +2047,13 @@ fn pointer_position(
         },
         point,
     ))
+}
+
+/// Whether the drawn pointer of an action follows the app's own geometry
+/// instead of the accessibility frame: only for an accessibility action on an
+/// element, since pointer and keyboard input go where the frame says.
+fn follows_app_geometry(op: ActionOp, target: ActTarget, moves: bool) -> bool {
+    matches!(target, ActTarget::Element { .. }) && !moves && !op.takes_point()
 }
 
 /// Where a Flutter app itself places `element`, in screen points; `None`
@@ -3479,6 +3486,26 @@ impl qracer_core::adapter::RecordingSource for MacosRecording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Harm if it fails: a pointer action sent with `--input semantic` is
+    /// still clicked at the accessibility frame, so its ring lands on the
+    /// app's own rectangle while the click misses it (measured: 332.5 pt).
+    #[test]
+    fn only_accessibility_actions_on_elements_follow_the_app_geometry() {
+        let element = ActTarget::Element { element: 7 };
+        assert!(follows_app_geometry(ActionOp::Press, element, false));
+        assert!(!follows_app_geometry(ActionOp::Press, element, true));
+        for op in [
+            ActionOp::Click,
+            ActionOp::DoubleClick,
+            ActionOp::RightClick,
+            ActionOp::Drag,
+            ActionOp::Scroll,
+            ActionOp::Hover,
+        ] {
+            assert!(!follows_app_geometry(op, element, false), "{op:?}");
+        }
+    }
 
     #[test]
     fn path_targets_match_the_recorded_adapter_pattern() {

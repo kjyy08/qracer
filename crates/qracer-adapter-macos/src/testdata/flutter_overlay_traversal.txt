@@ -1,0 +1,180 @@
+SemanticsNode#0
+ │ Rect.fromLTRB(0.0, 0.0, 800.0, 600.0)
+ │
+ └─SemanticsNode#1
+   │ Rect.fromLTRB(0.0, 0.0, 800.0, 600.0)
+   │ textDirection: ltr
+   │
+   └─SemanticsNode#2
+     │ Rect.fromLTRB(0.0, 0.0, 800.0, 600.0)
+     │ sortKey: OrdinalSortKey#b8aac(order: 0.0)
+     │
+     └─SemanticsNode#3
+       │ Rect.fromLTRB(0.0, 0.0, 800.0, 600.0)
+       │ flags: scopesRoute
+       │
+       ├─SemanticsNode#4
+       │   Rect.fromLTRB(40.0, 40.0, 111.2, 60.0)
+       │   label: "Last: none"
+       │   textDirection: ltr
+       │
+       ├─SemanticsNode#5
+       │   Rect.fromLTRB(40.0, 300.0, 160.0, 332.0)
+       │   actions: focus, tap
+       │   flags: isButton, hasEnabledState, isEnabled, isFocusable
+       │   label: "NormalBtn"
+       │   textDirection: ltr
+       │
+       └─SemanticsNode#6
+         │ Rect.fromLTRB(500.0, 520.0, 640.0, 548.0)
+         │ traversalParentIdentifier: _OverlayPortalState#5994f
+         │
+         ├─SemanticsNode#8
+         │ │ Rect.fromLTRB(0.0, 0.0, 800.0, 600.0)
+         │ │ traversalChildIdentifier: _OverlayPortalState#5994f
+         │ │
+         │ ├─SemanticsNode#9
+         │ │   Rect.fromLTRB(340.0, 168.0, 640.0, 208.0)
+         │ │   actions: focus, tap
+         │ │   flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │ │   label: "PopItemA"
+         │ │   textDirection: ltr
+         │ │
+         │ ├─SemanticsNode#10
+         │ │   merge boundary ⛔️
+         │ │   Rect.fromLTRB(340.0, 212.0, 640.0, 256.0)
+         │ │   actions: focus, tap
+         │ │   flags: isFocusable
+         │ │   label:
+         │ │     "MergedTitle
+         │ │     MergedSub"
+         │ │   textDirection: ltr
+         │ │
+         │ ├─SemanticsNode#11
+         │ │ │ merge boundary ⛔️
+         │ │ │ Rect.fromLTRB(340.0, 260.0, 640.0, 300.0)
+         │ │ │
+         │ │ └─SemanticsNode#12
+         │ │   │ merged up ⬆️
+         │ │   │ Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │ │   │ actions: tap
+         │ │   │ flags: isButton
+         │ │   │ label: "OuterTab"
+         │ │   │ textDirection: ltr
+         │ │   │
+         │ │   └─SemanticsNode#13
+         │ │       merged up ⬆️
+         │ │       Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │ │       label:
+         │ │         "InnerTab
+         │ │         InnerTab"
+         │ │       textDirection: ltr
+         │ │
+         │ ├─SemanticsNode#14
+         │ │ │ Rect.fromLTRB(340.0, 304.0, 640.0, 344.0)
+         │ │ │ traversalParentIdentifier: _OverlayPortalState#e879f
+         │ │ │ tooltip: "TooltipTip"
+         │ │ │ textDirection: ltr
+         │ │ │
+         │ │ └─SemanticsNode#15
+         │ │     Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │ │     actions: focus, tap
+         │ │     flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │ │     label: "TipBtn"
+         │ │     textDirection: ltr
+         │ │
+         │ └─SemanticsNode#16
+         │   │ Rect.fromLTRB(340.0, 348.0, 640.0, 508.0)
+         │   │
+         │   └─SemanticsNode#29
+         │     │ Rect.fromLTRB(0.0, 0.0, 300.0, 160.0)
+         │     │ actions: scrollDown, scrollToOffset, scrollUp
+         │     │ flags: hasImplicitScrolling
+         │     │ scrollChildren: 6
+         │     │ scrollIndex: 1
+         │     │ scrollExtentMin: 0.0
+         │     │ scrollPosition: 60.0
+         │     │ scrollExtentMax: 80.0
+         │     │
+         │     ├─SemanticsNode#17
+         │     │ │ Rect.fromLTRB(0.0, -60.0, 300.0, -20.0)
+         │     │ │ tags: RenderViewport.twoPane
+         │     │ │ flags: isHidden
+         │     │ │ HIDDEN
+         │     │ │ indexInParent: 0
+         │     │ │
+         │     │ └─SemanticsNode#18
+         │     │     Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │     │     actions: focus, tap
+         │     │     flags: isButton, hasEnabledState, isEnabled, isHidden,
+         │     │       isFocusable
+         │     │     HIDDEN
+         │     │     label: "ScrollRow0"
+         │     │     textDirection: ltr
+         │     │
+         │     ├─SemanticsNode#19
+         │     │ │ Rect.fromLTRB(0.0, 0.0, 300.0, 20.0)
+         │     │ │ tags: RenderViewport.twoPane
+         │     │ │ indexInParent: 1
+         │     │ │
+         │     │ └─SemanticsNode#20
+         │     │     Rect.fromLTRB(0.0, 20.0, 300.0, 40.0)
+         │     │     actions: focus, tap
+         │     │     flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │     │     label: "ScrollRow1"
+         │     │     textDirection: ltr
+         │     │
+         │     ├─SemanticsNode#21
+         │     │ │ Rect.fromLTRB(0.0, 20.0, 300.0, 60.0)
+         │     │ │ tags: RenderViewport.twoPane
+         │     │ │ indexInParent: 2
+         │     │ │
+         │     │ └─SemanticsNode#22
+         │     │     Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │     │     actions: focus, tap
+         │     │     flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │     │     label: "ScrollRow2"
+         │     │     textDirection: ltr
+         │     │
+         │     ├─SemanticsNode#23
+         │     │ │ Rect.fromLTRB(0.0, 60.0, 300.0, 100.0)
+         │     │ │ tags: RenderViewport.twoPane
+         │     │ │ indexInParent: 3
+         │     │ │
+         │     │ └─SemanticsNode#24
+         │     │     Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │     │     actions: focus, tap
+         │     │     flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │     │     label: "ScrollRow3"
+         │     │     textDirection: ltr
+         │     │
+         │     ├─SemanticsNode#25
+         │     │ │ Rect.fromLTRB(0.0, 100.0, 300.0, 140.0)
+         │     │ │ tags: RenderViewport.twoPane
+         │     │ │ indexInParent: 4
+         │     │ │
+         │     │ └─SemanticsNode#26
+         │     │     Rect.fromLTRB(0.0, 0.0, 300.0, 40.0)
+         │     │     actions: focus, tap
+         │     │     flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │     │     label: "ScrollRow4"
+         │     │     textDirection: ltr
+         │     │
+         │     └─SemanticsNode#27
+         │       │ Rect.fromLTRB(0.0, 140.0, 300.0, 160.0)
+         │       │ tags: RenderViewport.twoPane
+         │       │ indexInParent: 5
+         │       │
+         │       └─SemanticsNode#28
+         │           Rect.fromLTRB(0.0, 0.0, 300.0, 20.0)
+         │           actions: focus, tap
+         │           flags: isButton, hasEnabledState, isEnabled, isFocusable
+         │           label: "ScrollRow5"
+         │           textDirection: ltr
+         │
+         └─SemanticsNode#7
+             Rect.fromLTRB(0.0, 0.0, 140.0, 28.0)
+             actions: focus, tap
+             flags: isButton, hasEnabledState, isEnabled, isFocusable
+             label: "Chip"
+             textDirection: ltr

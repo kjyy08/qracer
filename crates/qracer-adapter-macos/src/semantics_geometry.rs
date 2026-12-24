@@ -41,7 +41,7 @@ enum Placement {
 type Affine = [f64; 6];
 
 const IDENTITY: Affine = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-const TEXT_PROPERTIES: [&str; 4] = ["label: \"", "value: \"", "hint: \"", "tooltip: \""];
+const TEXT_PROPERTIES: [&str; 4] = ["label", "value", "hint", "tooltip"];
 
 #[derive(Debug, Clone, PartialEq)]
 struct DumpNode {
@@ -49,6 +49,9 @@ struct DumpNode {
     rect: Rect,
     placement: Placement,
     texts: Vec<String>,
+    labels: Vec<String>,
+    /// Shown by AppKit as part of the merge boundary above it.
+    merged_up: bool,
     children: Vec<usize>,
 }
 
@@ -159,16 +162,28 @@ fn parse_dump(dump: &str) -> Option<Vec<DumpNode>> {
     let mut nodes: Vec<DumpNode> = Vec::new();
     let mut rects: Vec<Option<(Rect, Placement)>> = Vec::new();
     let mut open: Vec<(usize, usize)> = Vec::new();
-    let mut quoted: Option<String> = None;
+    let mut quoted: Option<(&str, String)> = None;
+    let mut named: Option<&str> = None;
     for raw in dump.lines() {
         let line = raw.trim_start_matches(is_drawn).trim_end();
-        if let Some(text) = quoted.as_mut() {
+        if let Some((property, text)) = quoted.as_mut() {
             text.push('\n');
             text.push_str(line);
             if let Some(whole) = text.strip_suffix('"') {
                 let whole = whole.to_owned();
-                nodes.last_mut()?.texts.push(whole);
+                nodes.last_mut()?.add_text(property, whole);
                 quoted = None;
+            }
+            continue;
+        }
+        // A text with a line break is printed as a quoted block below its
+        // bare name.
+        if let Some(property) = named.take()
+            && let Some(text) = line.strip_prefix('"')
+        {
+            match text.strip_suffix('"') {
+                Some(whole) => nodes.last_mut()?.add_text(property, whole.to_owned()),
+                None => quoted = Some((property, text.to_owned())),
             }
             continue;
         }
@@ -195,6 +210,8 @@ fn parse_dump(dump: &str) -> Option<Vec<DumpNode>> {
                 },
                 placement: Placement::Shifted,
                 texts: Vec::new(),
+                labels: Vec::new(),
+                merged_up: false,
                 children: Vec::new(),
             });
             rects.push(None);
@@ -206,13 +223,19 @@ fn parse_dump(dump: &str) -> Option<Vec<DumpNode>> {
         };
         if line.starts_with("Rect.") {
             *rects.last_mut()? = Some(rect_line(line)?);
-        } else if let Some(text) = TEXT_PROPERTIES
+        } else if line.starts_with("merged up") {
+            node.merged_up = true;
+        } else if let Some((property, rest)) = TEXT_PROPERTIES
             .iter()
-            .find_map(|property| line.strip_prefix(property))
+            .find_map(|property| Some((*property, line.strip_prefix(property)?.strip_prefix(':')?)))
         {
-            match text.strip_suffix('"') {
-                Some(whole) => node.texts.push(whole.to_owned()),
-                None => quoted = Some(text.to_owned()),
+            if rest.is_empty() {
+                named = Some(property);
+            } else if let Some(text) = rest.strip_prefix(" \"") {
+                match text.strip_suffix('"') {
+                    Some(whole) => node.add_text(property, whole.to_owned()),
+                    None => quoted = Some((property, text.to_owned())),
+                }
             }
         }
     }
@@ -220,6 +243,43 @@ fn parse_dump(dump: &str) -> Option<Vec<DumpNode>> {
         (node.rect, node.placement) = rect?;
     }
     (!nodes.is_empty() && quoted.is_none()).then_some(nodes)
+}
+
+impl DumpNode {
+    fn add_text(&mut self, property: &str, text: String) {
+        if property == "label" {
+            self.labels.push(text.clone());
+        }
+        self.texts.push(text);
+    }
+}
+
+fn merged_labels(nodes: &[DumpNode], index: usize, labels: &mut Vec<String>) {
+    labels.extend(nodes[index].labels.iter().cloned());
+    for child in &nodes[index].children {
+        merged_labels(nodes, *child, labels);
+    }
+}
+
+/// Folds every subtree merged up into a merge boundary into that node, as
+/// AppKit shows it: without those children, labelled with every label of the
+/// boundary and the merged nodes, one per line.
+fn fold_merged(nodes: &mut [DumpNode]) {
+    for index in 0..nodes.len() {
+        let (merged, kept): (Vec<usize>, Vec<usize>) = nodes[index]
+            .children
+            .iter()
+            .partition(|child| nodes[**child].merged_up);
+        if merged.is_empty() {
+            continue;
+        }
+        let mut labels = nodes[index].labels.clone();
+        for child in merged {
+            merged_labels(nodes, child, &mut labels);
+        }
+        nodes[index].children = kept;
+        nodes[index].texts.push(labels.join("\n"));
+    }
 }
 
 fn place(nodes: &[DumpNode], index: usize, parent: Affine, placed: &mut HashMap<u32, Rect>) {
@@ -251,7 +311,7 @@ impl SemanticsGeometry {
     /// `debugDumpSemanticsTreeInInverseHitTestOrder`; `None` unless both show
     /// the same nodes, each once.
     pub fn parse(traversal: &str, hit_test: &str) -> Option<Self> {
-        let traversal = parse_dump(traversal)?;
+        let mut traversal = parse_dump(traversal)?;
         let hit_test = parse_dump(hit_test)?;
         let ids = |nodes: &[DumpNode]| {
             let mut ids: Vec<u32> = nodes.iter().map(|node| node.id).collect();
@@ -262,6 +322,7 @@ impl SemanticsGeometry {
         if ids(&traversal)? != ids(&hit_test)? {
             return None;
         }
+        fold_merged(&mut traversal);
         let mut placed = HashMap::new();
         place(&hit_test, 0, IDENTITY, &mut placed);
         let root = placed[&hit_test[0].id];
@@ -617,6 +678,87 @@ mod tests {
         assert_eq!(
             SemanticsGeometry::parse("Semantics not generated.", HIT_TEST),
             None
+        );
+    }
+
+    const OVERLAY_TRAVERSAL: &str = include_str!("testdata/flutter_overlay_traversal.txt");
+    const OVERLAY_HIT_TEST: &str = include_str!("testdata/flutter_overlay_hit_test.txt");
+
+    /// The accessibility path from the view's group to the overlay root
+    /// (node 8) of the measured app, then one more step.
+    fn into_measured_overlay(last: AxStep) -> Vec<AxStep> {
+        vec![
+            step(0, 1),
+            step(0, 1),
+            step(0, 1),
+            step(0, 1),
+            step(2, 3),
+            step(0, 2),
+            last,
+        ]
+    }
+
+    fn measured() -> SemanticsGeometry {
+        SemanticsGeometry::parse(OVERLAY_TRAVERSAL, OVERLAY_HIT_TEST).unwrap()
+    }
+
+    /// Harm if it fails: a label with a line break, which Flutter prints as a
+    /// quoted block below a bare `label:`, never matches, and the ring of a
+    /// `MergeSemantics` popover item stays on the anchor's edge (measured:
+    /// 286.5 pt off).
+    #[test]
+    fn a_label_printed_below_its_name_is_read_from_the_quoted_block() {
+        assert_eq!(
+            measured().locate(
+                &into_measured_overlay(step(1, 5)),
+                0,
+                &["MergedTitle\nMergedSub"],
+                (800.0, 600.0)
+            ),
+            Some(Rect {
+                x: 340.0,
+                y: 212.0,
+                w: 300.0,
+                h: 44.0
+            })
+        );
+    }
+
+    /// Harm if it fails: AppKit shows a merge boundary without the children
+    /// merged up into it and with their labels joined, so the dump never lines
+    /// up and the ring stays on the anchor's edge (measured: 240.5 pt off).
+    #[test]
+    fn children_merged_up_fold_into_their_merge_boundary() {
+        assert_eq!(
+            measured().locate(
+                &into_measured_overlay(step(2, 5)),
+                0,
+                &["OuterTab\nInnerTab\nInnerTab"],
+                (800.0, 600.0)
+            ),
+            Some(Rect {
+                x: 340.0,
+                y: 260.0,
+                w: 300.0,
+                h: 40.0
+            })
+        );
+    }
+
+    /// Harm if it fails: rows of a scrolled list inside the overlay, hidden
+    /// rows included, are placed by the wrong parent.
+    #[test]
+    fn a_scrolled_row_in_the_measured_overlay_is_placed_through_its_viewport() {
+        let mut path = into_measured_overlay(step(4, 5));
+        path.extend([step(0, 1), step(2, 6), step(0, 1)]);
+        assert_eq!(
+            measured().locate(&path, 0, &["ScrollRow2"], (800.0, 600.0)),
+            Some(Rect {
+                x: 340.0,
+                y: 368.0,
+                w: 300.0,
+                h: 40.0
+            })
         );
     }
 }
