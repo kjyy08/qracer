@@ -14,6 +14,7 @@ manifest.json      [{path, bytes, sha256}]
 
 - The qracer build that produced the bundle is the top-level `producer.version` in the first `prepare` line (the build of the daemon that handled the session). If it is missing, the bundle was produced by an earlier build. Do not guess from install times.
 - A session opened with a feature map records the map's absolute path (`root`) and content hash (`sha256`) in `request.feature_map` of the `prepare` line. Editing the map during the session does not change it.
+- **`generation` on `act` rows:** an `act` row records the generation its ref was dispatched against. The CLI reply of `act --expect` reports the generation after its internal re-observation instead, the same value as the following internal `expect` row. A reply without `--expect` or `--require-effect` shows the row's generation. Take the next refs from the reply; read the row to see which observation the action aimed at.
 - A session opened with a profile or sandbox records the chosen sandbox `{id, profile, ownership}` in `request.sandbox` of the first `prepare` line, so copy it into the report as is (it is also recorded for failed `prepare` attempts, and template variables never go into this field).
 
 ## `summary.json`

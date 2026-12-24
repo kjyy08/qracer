@@ -32,3 +32,19 @@ fn warning_codes_and_wait_bound_are_documented() {
     }
     assert!(PROTOCOL.contains(&format!("at most {MAX_WITHIN_MS}")));
 }
+
+const EVIDENCE: &str = include_str!("../../../skills/qracer/references/evidence.md");
+
+/// Harm if it fails: a reader comparing an `act --expect` reply with its
+/// evidence row sees two different `generation` values and reports the
+/// bundle as inconsistent.
+#[test]
+fn evidence_reference_explains_act_row_and_reply_generations() {
+    let line = EVIDENCE
+        .lines()
+        .find(|line| line.contains("`generation`") && line.contains("`act`"))
+        .expect("evidence.md explains `generation` on `act` rows");
+    for needed in ["dispatched", "--expect", "re-observ", "expect"] {
+        assert!(line.contains(needed), "missing {needed:?} in: {line}");
+    }
+}
