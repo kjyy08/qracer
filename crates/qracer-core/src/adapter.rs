@@ -380,7 +380,7 @@ pub fn check_point(capability: &ActionCapability, op: ActionOp, protocol: u32) -
     Ok(())
 }
 
-const POINT_TARGET_HINT: &str = "pass --ref from the latest snapshot for this action; to aim at \
+pub const POINT_TARGET_HINT: &str = "pass --ref from the latest snapshot for this action; to aim at \
      pixels, use an action listed in point_ops with --at (for example click), then take a new \
      snapshot for the ref";
 

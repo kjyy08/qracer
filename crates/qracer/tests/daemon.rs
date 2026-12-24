@@ -1689,6 +1689,85 @@ fn session_not_found_names_the_previous_daemon_only_after_an_unclean_exit() {
     );
 }
 
+/// Harm if it fails: a `--at` refusal sent with a value, or inside a
+/// protected interval, reaches the caller and the evidence without the list
+/// of point actions and the hint, so the caller retries the refused request.
+#[test]
+fn point_target_guidance_survives_value_and_protection_privacy() {
+    let home = TestHome::new();
+    let prepared = home.ok(&["prepare", "--adapter", "fake", "--target", "demo"]);
+    let session = prepared["session"].as_str().unwrap().to_owned();
+    let evidence = PathBuf::from(prepared["evidence_dir"].as_str().unwrap());
+    home.ok(&["snapshot", "--session", &session]);
+    home.ok(&["shot", "--session", &session]);
+    let point_ops = json!([
+        "click",
+        "hover",
+        "double-click",
+        "right-click",
+        "drag",
+        "scroll"
+    ]);
+    let guided = |details: &serde_json::Value, op: Option<&str>| {
+        assert_eq!(details["reason"], "point_target_unsupported", "{details:#}");
+        assert_eq!(details["point_ops"], point_ops, "{details:#}");
+        assert!(
+            details["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("--ref")),
+            "{details:#}"
+        );
+        if let Some(op) = op {
+            assert_eq!(details["op"], op, "{details:#}");
+        }
+        assert!(!details.to_string().contains("qa-check"), "{details:#}");
+    };
+    let act = |id: &str, extra: &[&str], exit: i32, code: &str| {
+        let mut args = vec!["act", "--session", &session, "--request-id", id];
+        args.extend_from_slice(extra);
+        home.fails(&args, exit, code)
+    };
+    let batch = r#"[{"op": "type-text", "at": "s1:1,1", "value": "qa-check"}]"#;
+    let single = act(
+        "single-value",
+        &["--op", "type-text", "--at", "s1:1,1", "--value", "qa-check"],
+        1,
+        "unsupported",
+    );
+    guided(&single["details"], Some("type-text"));
+    let batched = act("batch-value", &["--actions", batch], 2, "invalid_args");
+    guided(&batched["details"], None);
+
+    home.ok(&["protect", "start", "--session", &session]);
+    let single = act(
+        "single-protected",
+        &["--op", "press", "--at", "s1:1,1"],
+        1,
+        "unsupported",
+    );
+    guided(&single["details"], Some("press"));
+    let batched = act(
+        "batch-protected",
+        &["--actions", r#"[{"op": "press", "at": "s1:1,1"}]"#],
+        2,
+        "invalid_args",
+    );
+    guided(&batched["details"], None);
+    home.ok(&["protect", "end", "--session", &session]);
+    home.ok(&["cleanup", "--session", &session]);
+
+    let refusals: Vec<_> = steps(&evidence)
+        .into_iter()
+        .filter(|row| row["result"]["error"]["details"]["reason"] == "point_target_unsupported")
+        .collect();
+    assert_eq!(refusals.len(), 4, "{refusals:#?}");
+    for row in &refusals {
+        let single = row["request"].get("actions").is_none();
+        let op = single.then(|| row["request"]["op"].as_str().unwrap());
+        guided(&row["result"]["error"]["details"], op);
+    }
+}
+
 #[test]
 fn lifecycle_missing_corrupt_and_older_state_do_not_block_startup() {
     let legacy = serde_json::to_vec(&json!({

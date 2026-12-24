@@ -1115,8 +1115,49 @@ pub fn withhold_from_error(action: &Value, error: &mut crate::Error) {
     if leaks(&error.message, &secrets, Match::Anywhere) {
         error.message = WITHHELD_MESSAGE.to_owned();
     }
-    error.details = keep_paths(&error.details, ERROR_DETAILS);
+    let mut details = keep_paths(&error.details, ERROR_DETAILS);
+    keep_static_guidance(&error.details, &mut details);
+    error.details = details;
     scrub(&mut error.details, &secrets);
+}
+
+/// Copies from `original` into `kept` the error details that are qracer's
+/// own fixed guidance rather than data: an action name, the actions that
+/// take a screenshot point and the static point hint. Any other value under
+/// these keys stays withheld.
+fn keep_static_guidance(original: &Value, kept: &mut Value) {
+    let Some(source) = original.as_object() else {
+        return;
+    };
+    let point_ops = Value::from(crate::adapter::ActionOp::point_ops());
+    let fixed = [
+        (
+            "op",
+            source.get("op").filter(|op| {
+                op.as_str()
+                    .is_some_and(|text| crate::adapter::ActionOp::parse(text).is_ok())
+            }),
+        ),
+        (
+            "point_ops",
+            source.get("point_ops").filter(|ops| **ops == point_ops),
+        ),
+        (
+            "hint",
+            source
+                .get("hint")
+                .filter(|hint| hint.as_str() == Some(crate::adapter::POINT_TARGET_HINT)),
+        ),
+    ];
+    for (key, value) in fixed {
+        let Some(value) = value else {
+            continue;
+        };
+        if !kept.is_object() {
+            *kept = Value::Object(Map::new());
+        }
+        kept[key] = value.clone();
+    }
 }
 
 /// The error returned to the agent for an action stored under `privacy`.
@@ -1331,7 +1372,8 @@ fn sanitize_step_with(step: &mut StepRecord, extra_secrets: Vec<String>) {
             error.message = WITHHELD_MESSAGE.to_owned();
             withheld.insert("result.error.message".to_owned());
         }
-        let mut details = Some(error.details.clone());
+        let original = error.details.clone();
+        let mut details = Some(original.clone());
         cut(
             &mut details,
             ERROR_DETAILS,
@@ -1342,6 +1384,7 @@ fn sanitize_step_with(step: &mut StepRecord, extra_secrets: Vec<String>) {
         if withhold_non_labels(Some(&mut error.details)) {
             withheld.insert("result.error.details".to_owned());
         }
+        keep_static_guidance(&original, &mut error.details);
     }
     // An expectation names screen text, so a secret of any length anywhere
     // in it withholds the whole expectation, in the condition and in the
@@ -1400,6 +1443,93 @@ mod tests {
     /// Synthetic marker that stands for a secret in these tests. Never a real
     /// credential.
     const MARK: &str = "SYNTH-SECRET-7Q4Z";
+
+    fn point_refusal() -> Error {
+        let capability = crate::adapter::ActionCapability {
+            support: crate::adapter::Support::Supported,
+            input_class: crate::adapter::InputClass::TargetedInput,
+            needs_foreground: false,
+            point: true,
+            human: None,
+        };
+        crate::adapter::check_point(&capability, crate::adapter::ActionOp::TypeText, 2).unwrap_err()
+    }
+
+    fn assert_point_guidance(details: &Value) {
+        assert_eq!(details["reason"], "point_target_unsupported", "{details}");
+        assert_eq!(details["op"], "type-text", "{details}");
+        assert_eq!(
+            details["point_ops"],
+            json!(crate::adapter::ActionOp::point_ops()),
+            "{details}"
+        );
+        assert_eq!(
+            details["hint"],
+            crate::adapter::POINT_TARGET_HINT,
+            "{details}"
+        );
+    }
+
+    /// Harm if it fails: a `--at` refusal sent with `--value`, or inside a
+    /// protected interval, loses the list of point actions and the hint in
+    /// the reply and the record, so the caller retries the refused request.
+    #[test]
+    fn point_target_guidance_survives_privacy_rules_in_reply_and_record() {
+        let action = json!({"op": "type-text", "at": "s1:1,1", "value": "qa-check"});
+        let mut reply = point_refusal();
+        withhold_from_error(&action, &mut reply);
+        assert_point_guidance(&reply.details);
+
+        for reason in [Reason::TargetUnverified, Reason::Explicit] {
+            let mut record = step("act", action.clone());
+            record.result = StepResult::failed(point_refusal());
+            record.privacy = Some(StepPrivacy::of(reason));
+            sanitize_step(&mut record);
+            assert_point_guidance(&record.result.error.as_ref().unwrap().details);
+            sanitize_step(&mut record);
+            assert_point_guidance(&record.result.error.as_ref().unwrap().details);
+        }
+    }
+
+    /// Harm if it fails: any hint, op or point list an adapter writes passes
+    /// the privacy rules, and screen text or a typed value leaks through it.
+    #[test]
+    fn only_the_static_point_guidance_passes_the_privacy_rules() {
+        let action = json!({"op": "type-text", "at": "s1:1,1", "value": MARK});
+        let dynamic = || {
+            Error::new(ErrorCode::Unsupported, "refused").with_details(json!({
+                "reason": "point_target_unsupported",
+                "op": format!("type {MARK} here"),
+                "point_ops": ["click", MARK],
+                "hint": format!("type {MARK} into the field"),
+            }))
+        };
+        let mut reply = dynamic();
+        withhold_from_error(&action, &mut reply);
+        let mut record = step("act", action.clone());
+        record.result = StepResult::failed(dynamic());
+        record.privacy = Some(StepPrivacy::of(Reason::TargetUnverified));
+        sanitize_step(&mut record);
+        for details in [
+            &reply.details,
+            &record.result.error.as_ref().unwrap().details,
+        ] {
+            for key in ["op", "point_ops", "hint"] {
+                assert!(details.get(key).is_none(), "{key} kept: {details}");
+            }
+            assert!(!details.to_string().contains(MARK), "{details}");
+        }
+
+        let secret =
+            json!({"op": "type-text", "at": "s1:1,1", "value": crate::adapter::POINT_TARGET_HINT});
+        let mut reply = point_refusal();
+        withhold_from_error(&secret, &mut reply);
+        assert_ne!(
+            reply.details["hint"],
+            crate::adapter::POINT_TARGET_HINT,
+            "{reply:?}"
+        );
+    }
 
     fn node(role: &str, name: Option<&str>, value: Option<&str>) -> Node {
         Node {
