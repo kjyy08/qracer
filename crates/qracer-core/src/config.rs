@@ -422,6 +422,32 @@ pub struct UserConfig {
     pub project_prepare: Option<ProjectPreparePolicy>,
     #[serde(default)]
     pub profile_trust: ProfileTrustPolicy,
+    #[serde(default)]
+    pub daemon: DaemonPolicy,
+}
+
+/// `[daemon]` of the user config.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonPolicy {
+    /// Variables the daemon gets from the environment of the command that
+    /// starts it, besides the built-in ones: names, or prefixes ending in `*`.
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
+}
+
+/// Why `pattern` is not a variable name or a prefix ending in `*`.
+fn env_pattern_problem(pattern: &str) -> Option<&'static str> {
+    let stem = pattern.strip_suffix('*').unwrap_or(pattern);
+    if stem.is_empty() {
+        Some("is empty or only *")
+    } else if stem.contains(['=', '\0']) {
+        Some("contains = or NUL")
+    } else if stem.contains('*') {
+        Some("has * before its end")
+    } else {
+        None
+    }
 }
 
 impl UserConfig {
@@ -458,6 +484,14 @@ impl UserConfig {
                     "{}: [project_prepare] max_{}",
                     path.display(),
                     error.message
+                )));
+            }
+        }
+        for pattern in &config.daemon.inherit_env {
+            if let Some(problem) = env_pattern_problem(pattern) {
+                return Err(Error::invalid_args(format!(
+                    "{}: [daemon] inherit_env {pattern:?} {problem}; give a variable name or a prefix ending in *",
+                    path.display()
                 )));
             }
         }
@@ -524,6 +558,33 @@ mod tests {
         assert!(schema.message.contains("schema_version 9"), "{schema}");
         let unknown =
             UserConfig::parse("schema_version = 1\ndefault_adapter = \"x\"\n", path).unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn daemon_inherit_env_takes_names_and_trailing_star_prefixes() {
+        let path = Path::new("/c.toml");
+        let config = UserConfig::parse(
+            "schema_version = 1\n[daemon]\ninherit_env = [\"SSH_AUTH_SOCK\", \"MY_TOOL_*\"]\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(config.daemon.inherit_env, ["SSH_AUTH_SOCK", "MY_TOOL_*"]);
+        let none = UserConfig::parse("schema_version = 1\n", path).unwrap();
+        assert!(none.daemon.inherit_env.is_empty());
+    }
+
+    #[test]
+    fn daemon_inherit_env_refuses_what_is_not_a_name_or_prefix() {
+        let path = Path::new("/c.toml");
+        for bad in ["", "A=B", "A\\u0000B", "*", "A*B", "**"] {
+            let text = format!("schema_version = 1\n[daemon]\ninherit_env = [\"{bad}\"]\n");
+            let error = UserConfig::parse(&text, path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgs, "{bad:?}");
+            assert!(error.message.contains("inherit_env"), "{bad:?}: {error}");
+        }
+        let unknown =
+            UserConfig::parse("schema_version = 1\n[daemon]\nenv = [\"A\"]\n", path).unwrap_err();
         assert_eq!(unknown.code, ErrorCode::InvalidArgs);
     }
 
