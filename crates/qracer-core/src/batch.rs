@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::adapter::{
     ActOutcome, ActRequest, ActTarget, ActionOp, FocusPolicy, InputClass, InputMode, ScrollBy,
-    SessionContext, Verification,
+    SessionContext, Verification, with_point_target_guidance,
 };
 use crate::protocol::{Error, Result};
 use crate::session::ShotPoint;
@@ -280,14 +280,14 @@ pub fn validate(actions: &[BatchAction]) -> Result<()> {
                         ));
                     }
                     (None, Some(_)) if !op.takes_point() => {
-                        return Err(refused(
+                        return Err(with_point_target_guidance(refused(
                             index,
                             "point_target_unsupported",
                             format!(
                                 "{} needs an element ref, not a screenshot point",
                                 op.as_str()
                             ),
-                        ));
+                        )));
                     }
                     _ => {}
                 }

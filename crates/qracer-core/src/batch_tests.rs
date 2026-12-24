@@ -428,3 +428,25 @@ fn a_refused_op_or_entry_repeats_none_of_its_text() {
     .unwrap_err();
     assert!(!top.message.contains("SYNTH-TOP-SECRET"), "{}", top.message);
 }
+
+/// Harm if it fails: a batch entry refused for `at` explains less than the
+/// same action sent alone, so the caller cannot correct the batch.
+#[test]
+fn point_refusals_in_a_batch_carry_the_same_guidance_as_single_actions() {
+    let error = refusal(json!([{"op": "type-text", "at": "s1:1,1", "value": "x"}]));
+    assert_eq!(error.code, ErrorCode::InvalidArgs);
+    assert_eq!(error.details["reason"], "point_target_unsupported");
+    assert_eq!(error.details["index"], 0);
+    let capability = crate::adapter::ActionCapability {
+        support: crate::adapter::Support::Supported,
+        input_class: InputClass::TargetedInput,
+        needs_foreground: false,
+        point: true,
+        human: None,
+    };
+    let single = crate::adapter::check_point(&capability, crate::adapter::ActionOp::TypeText, 2)
+        .unwrap_err();
+    assert!(single.details["point_ops"].is_array(), "{single:?}");
+    assert_eq!(error.details["point_ops"], single.details["point_ops"]);
+    assert_eq!(error.details["hint"], single.details["hint"]);
+}

@@ -162,6 +162,15 @@ impl ActionOp {
         )
     }
 
+    /// The actions that take a screenshot point (`--at`).
+    pub fn point_ops() -> Vec<&'static str> {
+        ActionOp::ALL
+            .into_iter()
+            .filter(|op| op.takes_point())
+            .map(ActionOp::as_str)
+            .collect()
+    }
+
     /// Whether the action needs `--value`.
     pub fn takes_value(self) -> bool {
         matches!(
@@ -357,16 +366,33 @@ pub fn check_action(
 
 pub fn check_point(capability: &ActionCapability, op: ActionOp, protocol: u32) -> Result<()> {
     if !op.takes_point() || !capability.point || protocol < 2 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "this adapter does not take a screenshot point for the {} action",
-                op.as_str()
-            ),
-        )
-        .with_details(serde_json::json!({"reason": "point_target_unsupported", "op": op})));
+        return Err(with_point_target_guidance(
+            Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "this adapter does not take a screenshot point for the {} action",
+                    op.as_str()
+                ),
+            )
+            .with_details(serde_json::json!({"reason": "point_target_unsupported", "op": op})),
+        ));
     }
     Ok(())
+}
+
+const POINT_TARGET_HINT: &str = "pass --ref from the latest snapshot for this action; to aim at \
+     pixels, use an action listed in point_ops with --at (for example click), then take a new \
+     snapshot for the ref";
+
+/// Adds what a `point_target_unsupported` refusal needs for the next request:
+/// the actions that take a point and how to target this one instead.
+pub fn with_point_target_guidance(mut error: Error) -> Error {
+    if !error.details.is_object() {
+        error.details = serde_json::json!({});
+    }
+    error.details["point_ops"] = serde_json::json!(ActionOp::point_ops());
+    error.details["hint"] = serde_json::json!(POINT_TARGET_HINT);
+    error
 }
 
 /// Checks, after the adapter returned, that it kept the contract it declared:
@@ -1794,6 +1820,38 @@ mod tests {
         assert!(check_point(&click, ActionOp::Click, 2).is_ok());
         assert!(check_point(&click, ActionOp::Click, 1).is_err());
         assert!(check_point(&click, ActionOp::Press, 2).is_err());
+    }
+
+    /// Harm if it fails: a caller that sent `--at` to an action without a
+    /// point gets no list of actions that take one and retries the same
+    /// refused request.
+    #[test]
+    fn point_target_refusals_name_the_point_ops_and_the_next_step() {
+        let mut click = capability(InputClass::TargetedInput, false);
+        for (op, point) in [(ActionOp::TypeText, true), (ActionOp::Click, false)] {
+            click.point = point;
+            let error = check_point(&click, op, 2).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(error.details["reason"], "point_target_unsupported");
+            assert_eq!(error.details["op"], op.as_str());
+            assert_eq!(
+                error.details["point_ops"],
+                serde_json::json!([
+                    "click",
+                    "hover",
+                    "double-click",
+                    "right-click",
+                    "drag",
+                    "scroll"
+                ])
+            );
+            assert!(
+                error.details["hint"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("--ref")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
