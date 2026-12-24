@@ -718,7 +718,7 @@ struct Cached {
     read_at: Instant,
 }
 
-fn same_element(a: &AXUIElement, b: &AXUIElement) -> bool {
+pub(crate) fn same_element(a: &AXUIElement, b: &AXUIElement) -> bool {
     let (a, b): (&CFType, &CFType) = (a, b);
     objc2_core_foundation::CFEqual(Some(a), Some(b))
 }

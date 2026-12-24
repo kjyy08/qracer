@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use objc2_application_services::AXUIElement;
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType, CGRect};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use qracer_core::adapter::{
     ActOutcome, ActRequest, ActTarget, ActionOp, Adapter, AdapterInfo, Bounds, CleanupOutcome,
     CleanupRequest, FingerprintRequest, InputClass, InputMode, OwnedProcess, PrepareOutcome,
@@ -27,6 +27,7 @@ use crate::identity::{self, ProcessStamp};
 use crate::input::{self, Button};
 use crate::overlay::{self, Mark};
 use crate::policy::{self, Permission};
+use crate::semantics_geometry::{AxStep, SemanticsGeometry};
 use crate::toolkit::{self, Toolkit};
 use crate::tree::{self, Budget, Cut, RawNode};
 use crate::{guard, intervention, keys, visibility};
@@ -378,6 +379,7 @@ impl MacosAdapter {
                         bound_window_id,
                         target: None,
                         aim: None,
+                        semantics: None,
                     },
                 )
             },
@@ -733,12 +735,14 @@ impl MacosAdapter {
     /// Sends the drawn pointer toward the action's point and returns its
     /// travel; nothing is drawn for `key`. `human` aims at what a person
     /// would click for the action (the item of `select`, the arrow of
-    /// `increment`).
+    /// `increment`). `moves`: the action is sent as pointer or keyboard
+    /// input, which goes where the accessibility frame says.
     async fn point_for_action(
         &self,
         live: &mut Live,
         req: &ActRequest,
         human: bool,
+        moves: bool,
     ) -> Option<Travel> {
         live.cursor.as_ref()?;
         if req.op == ActionOp::Key {
@@ -750,6 +754,10 @@ impl MacosAdapter {
         let selector = live.target.window.clone();
         let bound_window_id = live.bound_window_id;
         let aim = human.then(|| (req.op, req.value.clone()));
+        let semantics = match req.target {
+            ActTarget::Element { .. } if !moves => self.app_semantics_geometry(live).await,
+            _ => None,
+        };
         let position = ax::run(
             self.config.timeout(),
             "locating the virtual pointer",
@@ -764,6 +772,7 @@ impl MacosAdapter {
                         bound_window_id,
                         target: Some(target),
                         aim: aim.as_ref().map(|(op, value)| (*op, value.as_deref())),
+                        semantics: semantics.as_ref(),
                     },
                 )
             },
@@ -1047,7 +1056,7 @@ impl MacosAdapter {
             && (declared.human.is_some() || req.op == ActionOp::TypeText);
         let moves = human_element
             || pointer && (req.input == InputMode::Human || req.op == ActionOp::Hover);
-        let travel = self.point_for_action(live, req, human_element).await;
+        let travel = self.point_for_action(live, req, human_element, moves).await;
         let (key, generation, op) = (self.key, req.generation, req.op);
         let selector = live.target.window.clone();
         let bound_window_id = live.bound_window_id;
@@ -1968,6 +1977,9 @@ struct PointerQuery<'a> {
     bound_window_id: Option<u32>,
     target: Option<ActTarget>,
     aim: Option<(ActionOp, Option<&'a str>)>,
+    /// The app's own placement of its semantics nodes, trusted over an
+    /// element's accessibility frame when the two trees line up.
+    semantics: Option<&'a SemanticsGeometry>,
 }
 
 fn pointer_position(
@@ -1982,6 +1994,7 @@ fn pointer_position(
         bound_window_id,
         target,
         aim,
+        semantics,
     } = query;
     let (window, point) = match target {
         Some(ActTarget::Element { element }) => {
@@ -1991,7 +2004,10 @@ fn pointer_position(
                 .unwrap_or(element);
             let window = window_of(&element, "locating the virtual pointer").ok()?;
             let frame = window_frame(&window).ok()?;
-            let rect = ax::frame(&element).ok()??;
+            let rect = match semantics.and_then(|g| semantics_frame(g, &element, &window, frame)) {
+                Some(rect) => rect,
+                None => ax::frame(&element).ok()??,
+            };
             (
                 window,
                 (
@@ -2030,6 +2046,63 @@ fn pointer_position(
             window: number,
         },
         point,
+    ))
+}
+
+/// Where a Flutter app itself places `element`, in screen points; `None`
+/// unless the element sits in the group holding the window's Flutter view and
+/// the path down to it lines up with the app's semantics tree.
+fn semantics_frame(
+    geometry: &SemanticsGeometry,
+    element: &CFRetained<AXUIElement>,
+    window: &AXUIElement,
+    window_frame: CGRect,
+) -> Option<CGRect> {
+    let mut chain = vec![element.clone()];
+    loop {
+        let parent = ax::element_attribute(chain.last()?, "AXParent").ok()??;
+        if ax::same_element(&parent, window) {
+            break;
+        }
+        // A snapshot reaches no element below its walk's depth.
+        if chain.len() > PRINT_DEPTH as usize {
+            return None;
+        }
+        chain.push(parent);
+    }
+    let view = chain.pop()?;
+    let view_frame = ax::frame(&view).ok()??;
+    if !tree::holds_flutter_view(bounds(window_frame), bounds(view_frame)) {
+        return None;
+    }
+    let mut path = Vec::with_capacity(chain.len());
+    let mut parent = view;
+    for child in chain.into_iter().rev() {
+        let children = ax::elements_attribute(&parent, "AXChildren").ok()?;
+        let index = children
+            .iter()
+            .position(|candidate| ax::same_element(candidate, &child))?;
+        path.push(AxStep {
+            index,
+            children: children.len(),
+        });
+        parent = child;
+    }
+    let element_children = ax::elements_attribute(element, "AXChildren").ok()?.len();
+    let texts: Vec<String> = ["AXTitle", "AXDescription", "AXValue"]
+        .into_iter()
+        .filter_map(|name| ax::text_attribute(element, name).ok().flatten())
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let rect = geometry.locate(
+        &path,
+        element_children,
+        &texts,
+        (view_frame.size.width, view_frame.size.height),
+    )?;
+    Some(CGRect::new(
+        CGPoint::new(view_frame.origin.x + rect.x, view_frame.origin.y + rect.y),
+        CGSize::new(rect.w, rect.h),
     ))
 }
 

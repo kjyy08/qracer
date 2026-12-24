@@ -11,6 +11,8 @@ const ASLEEP_AFTER: Duration = Duration::from_millis(300);
 const WAKE_LIMIT: Duration = Duration::from_millis(1_500);
 const CONNECT_LIMIT: Duration = Duration::from_secs(3);
 const SEMANTICS_LIMIT: Duration = Duration::from_secs(1);
+/// Each of the two dumps the drawn pointer waits for before an action.
+const SEMANTICS_GEOMETRY_LIMIT: Duration = Duration::from_millis(500);
 const REBUILD_LIMIT: Duration = Duration::from_secs(1);
 
 /// Whether the target window is fully covered by other windows, and what
@@ -285,6 +287,24 @@ impl MacosAdapter {
             .await
             .ok()?;
         source.semantics(SEMANTICS_LIMIT).await
+    }
+
+    /// Where the app itself places its semantics nodes, for the drawn
+    /// pointer. Asked for read-only, like [`Self::app_semantics`].
+    pub(super) async fn app_semantics_geometry(
+        &self,
+        live: &Live,
+    ) -> Option<crate::semantics_geometry::SemanticsGeometry> {
+        if live.toolkit != Toolkit::Flutter {
+            return None;
+        }
+        let address = Self::capture_address(live).ok()??;
+        let mut source = live.frames.lock().await;
+        source
+            .connect(live.app.stamp.pid, &address, CONNECT_LIMIT)
+            .await
+            .ok()?;
+        source.semantics_geometry(SEMANTICS_GEOMETRY_LIMIT).await
     }
 
     /// Without the app's own frame events: a Flutter tree that was dropped

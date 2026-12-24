@@ -39,6 +39,8 @@ mod input;
 pub mod overlay;
 #[cfg(target_os = "macos")]
 mod semantics;
+#[cfg(target_os = "macos")]
+mod semantics_geometry;
 
 #[cfg(target_os = "macos")]
 pub use activation::restore_attached;

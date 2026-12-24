@@ -396,6 +396,16 @@ pub fn convert(raw: &RawNode) -> Node {
     convert_in(raw, None)
 }
 
+/// Whether `group`, a child of `window`, is the one that fills the window
+/// below its title bar: the group holding a Flutter view.
+pub fn holds_flutter_view(window: Bounds, group: Bounds) -> bool {
+    let top = group.y - window.y;
+    (group.x - window.x).abs() <= 0.5
+        && (group.w - window.w).abs() <= 0.5
+        && (0.0..=128.0).contains(&top)
+        && (top + group.h - window.h).abs() <= 0.5
+}
+
 /// Runs `apply` on every node that Flutter draws: those in the group that
 /// fills the window below its title bar.
 pub fn in_flutter_content(node: &mut Node, apply: &mut impl FnMut(&mut Node)) {
@@ -417,12 +427,7 @@ pub fn in_flutter_content(node: &mut Node, apply: &mut impl FnMut(&mut Node)) {
             None => in_flutter_content(child, apply),
             Some(Some(window))
                 if child.role == "group"
-                    && child.bounds.is_some_and(|b| {
-                        b.x.abs() <= 0.5
-                            && (b.w - window.w).abs() <= 0.5
-                            && (0.0..=128.0).contains(&b.y)
-                            && (b.y + b.h - window.h).abs() <= 0.5
-                    }) =>
+                    && child.bounds.is_some_and(|b| holds_flutter_view(window, b)) =>
             {
                 inside(child, apply)
             }
@@ -719,6 +724,31 @@ fn node_digest(attrs: &AxAttrs, hasher: &mut impl std::hash::Hasher) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Harm if it fails: a window away from the screen's origin, as on a
+    /// second display, never holds a Flutter view, so its elements keep the
+    /// engine's frame for the drawn pointer.
+    #[test]
+    fn the_flutter_view_group_is_found_wherever_the_window_is() {
+        let rect = |x, y, w, h| Bounds { x, y, w, h };
+        let window = rect(2400.0, 500.0, 802.0, 632.0);
+        assert!(holds_flutter_view(
+            window,
+            rect(2400.0, 532.0, 802.0, 600.0)
+        ));
+        assert!(holds_flutter_view(
+            rect(0.0, 0.0, 802.0, 632.0),
+            rect(0.0, 32.0, 802.0, 600.0)
+        ));
+        assert!(!holds_flutter_view(
+            window,
+            rect(2400.0, 532.0, 400.0, 600.0)
+        ));
+        assert!(!holds_flutter_view(
+            window,
+            rect(2400.0, 500.0, 802.0, 600.0)
+        ));
+    }
 
     #[test]
     fn drops_are_measured_against_the_largest_recent_count() {

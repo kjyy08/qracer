@@ -3,12 +3,15 @@
 //! here captures pixels.
 use crate::observation::{self, Rpc};
 use crate::semantics::Semantics;
+use crate::semantics_geometry::SemanticsGeometry;
 use qracer_core::{Error, Result};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const CANCEL_LIMIT: Duration = Duration::from_millis(300);
 const SEMANTICS_EXTENSION: &str = "ext.flutter.debugDumpSemanticsTreeInTraversalOrder";
+const HIT_TEST_SEMANTICS_EXTENSION: &str =
+    "ext.flutter.debugDumpSemanticsTreeInInverseHitTestOrder";
 const SCHEDULER_LIBRARY: &str = "package:flutter/src/scheduler/binding.dart";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,16 +188,25 @@ impl FrameSource {
     /// What the app put into its accessibility semantics last; `None` when
     /// it has none to show or does not say.
     pub async fn semantics(&mut self, limit: Duration) -> Option<Semantics> {
+        Semantics::parse(&self.dump(SEMANTICS_EXTENSION, limit).await?)
+    }
+
+    /// Where the app places its semantics nodes; `None` when it does not say
+    /// or its tree changed between the two dumps.
+    pub async fn semantics_geometry(&mut self, limit: Duration) -> Option<SemanticsGeometry> {
+        let traversal = self.dump(SEMANTICS_EXTENSION, limit).await?;
+        let hit_test = self.dump(HIT_TEST_SEMANTICS_EXTENSION, limit).await?;
+        SemanticsGeometry::parse(&traversal, &hit_test)
+    }
+
+    async fn dump(&mut self, extension: &str, limit: Duration) -> Option<String> {
         let mut connection = self.0.take()?;
         let request = json!({"isolateId": connection.isolate});
-        let answer = tokio::time::timeout(
-            limit,
-            connection.rpc.call(SEMANTICS_EXTENSION, request, None),
-        )
-        .await
-        .ok()?;
+        let answer = tokio::time::timeout(limit, connection.rpc.call(extension, request, None))
+            .await
+            .ok()?;
         self.0 = Some(connection);
-        Semantics::parse(answer.ok()?["data"].as_str()?)
+        Some(answer.ok()?["data"].as_str()?.to_owned())
     }
 
     /// The first frame started after this call, or `None` when the app drew
