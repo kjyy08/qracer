@@ -707,6 +707,7 @@ async fn human_set_value_accepts_same_value_while_type_text_still_requires_chang
                     approach: None,
                     fallback: true,
                     observe_effect: true,
+                    window_order_baseline: None,
                 },
             );
             let same = match same {
@@ -738,6 +739,7 @@ async fn human_set_value_accepts_same_value_while_type_text_still_requires_chang
                     approach: None,
                     fallback: true,
                     observe_effect: true,
+                    window_order_baseline: None,
                 },
             );
             match rejected {
@@ -765,6 +767,7 @@ async fn human_set_value_accepts_same_value_while_type_text_still_requires_chang
                     approach: None,
                     fallback: true,
                     observe_effect: true,
+                    window_order_baseline: None,
                 },
             );
             match unchanged_type {
@@ -813,6 +816,7 @@ async fn human_set_value_rejected_after_typing_reports_the_keys_as_dispatched() 
                         approach: None,
                         fallback: true,
                         observe_effect: true,
+                        window_order_baseline: None,
                     },
                 );
                 match rejected {
@@ -2922,5 +2926,217 @@ async fn prepare_occlusion_check_defers_missing_window_but_rejects_minimized_flu
         let live = guard.as_ref().unwrap();
         let ready = h.adapter.check_occlusion_for_prepare(live).await.unwrap();
         assert!(ready.is_some());
+    }
+}
+
+/// Harm if it fails: human `type-text` omits inter-key window-order samples on
+/// normal runs or `window_raised` failures, or alters the existing `window_raised`
+/// error code/reason/dispatch/exit-code contract.
+#[tokio::test]
+async fn human_type_text_records_window_order_samples_on_success_and_window_raised() {
+    let f = Harness::new(Some(1), Some(3), false).await;
+    let owner_pid = (std::process::id() as i32) + 99;
+    let below = policy::Reading {
+        frontmost: Some(owner_pid),
+        key_focus: Some(owner_pid),
+        pointer: Some((10.0, 10.0)),
+        global_events: Some(0),
+        other_pointer_events: Some(0),
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: false,
+            windows_above_target: 2,
+            frontmost_windows_above_target: vec![300],
+            frontmost_windows_below_target: vec![],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![300],
+                frontmost_windows_below: vec![],
+            }],
+        }),
+    };
+    let raised = policy::Reading {
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: true,
+            windows_above_target: 0,
+            frontmost_windows_above_target: vec![],
+            frontmost_windows_below_target: vec![300],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![],
+                frontmost_windows_below: vec![300],
+            }],
+        }),
+        ..below.clone()
+    };
+
+    ax::run(Duration::from_secs(2), "setup text field", |_| {
+        ax::fake::with(|s| {
+            s.put_text(3, "AXRole", "AXTextField");
+            s.put_text(3, "AXValue", "");
+            s.typing_target = Some(3);
+        })
+        .unwrap();
+        let field = ax::fake::with(|s| s.nodes[3].clone()).unwrap();
+        ax::set_attribute(&field, "AXFocused", CFBoolean::new(true)).unwrap();
+    })
+    .await
+    .unwrap();
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), below.clone()]);
+        let outcome = f
+            .adapter
+            .act(qracer_core::adapter::ActRequest {
+                session: f.context.clone(),
+                state: Value::Null,
+                generation: 1,
+                target: ActTarget::Element { element: 4 },
+                op: ActionOp::TypeText,
+                value: Some("hello".into()),
+                focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+                to: None,
+                scroll: None,
+                input: InputMode::Human,
+                fallback: true,
+                observe_effect: true,
+            })
+            .await
+            .unwrap();
+        let samples = outcome.detail["window_order_samples"]
+            .as_array()
+            .expect("normal human type-text must record window_order_samples");
+        assert!(
+            samples.iter().any(|s| s["stage"] == "after_focus"),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|s| s["stage"] == "after_key" && s["index"] == 0),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|s| s["stage"] == "after_key" && s["index"] == 4),
+            "{samples:?}"
+        );
+        assert!(
+            samples.iter().any(|s| s["stage"] == "after_settle"),
+            "{samples:?}"
+        );
+        assert!(
+            samples.iter().all(|s| s["window_raised"] == false),
+            "{samples:?}"
+        );
+    }
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+        let error = f
+            .adapter
+            .act(qracer_core::adapter::ActRequest {
+                session: f.context.clone(),
+                state: Value::Null,
+                generation: 1,
+                target: ActTarget::Element { element: 4 },
+                op: ActionOp::TypeText,
+                value: Some("world".into()),
+                focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+                to: None,
+                scroll: None,
+                input: InputMode::Human,
+                fallback: true,
+                observe_effect: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.code.exit_code(), 1);
+        assert_eq!(error.details["reason"], "window_raised");
+        assert_eq!(error.details["action_dispatched"], true);
+        assert_eq!(error.details["phase"], "post_action_guard");
+        assert_eq!(error.details["retry"], "observe_only");
+        let samples = error.details["detail"]["window_order_samples"]
+            .as_array()
+            .expect("window_raised error details must carry window_order_samples");
+        let first_raised = samples
+            .iter()
+            .find(|s| s["window_raised"] == true)
+            .expect("samples must identify the first raised stage");
+        assert_eq!(first_raised["stage"], "after_settle");
+        assert_eq!(first_raised["overtaken_frontmost_windows"], json!([300]));
+        assert_eq!(first_raised["raised_target_windows"], json!([1001]));
+    }
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+        let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            raised.clone(),
+            raised.clone(),
+            raised.clone(),
+        ]);
+        let error = f
+            .adapter
+            .act(qracer_core::adapter::ActRequest {
+                session: f.context.clone(),
+                state: Value::Null,
+                generation: 1,
+                target: ActTarget::Element { element: 4 },
+                op: ActionOp::TypeText,
+                value: Some("abcde".into()),
+                focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+                to: None,
+                scroll: None,
+                input: InputMode::Human,
+                fallback: true,
+                observe_effect: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.code.exit_code(), 1);
+        assert_eq!(error.details["reason"], "window_raised");
+        assert_eq!(error.details["action_dispatched"], true);
+        assert_eq!(error.details["phase"], "post_action_guard");
+        assert_eq!(error.details["retry"], "observe_only");
+        let samples = error.details["detail"]["window_order_samples"]
+            .as_array()
+            .expect("mid-typing window_raised must record window_order_samples");
+        let summary: Vec<(&str, Option<u64>, bool)> = samples
+            .iter()
+            .map(|s| {
+                (
+                    s["stage"].as_str().unwrap(),
+                    s.get("index").and_then(Value::as_u64),
+                    s["window_raised"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("after_focus", None, false),
+                ("after_key", Some(0), false),
+                ("after_key", Some(1), false),
+                ("after_key", Some(2), true),
+                ("after_key", Some(4), true),
+                ("after_confirm", None, true),
+                ("after_settle", None, true),
+            ],
+            "{samples:?}"
+        );
+        let first_raised = samples.iter().find(|s| s["window_raised"] == true).unwrap();
+        assert_eq!(first_raised["stage"], "after_key");
+        assert_eq!(first_raised["index"], 2);
+        assert_eq!(first_raised["overtaken_frontmost_windows"], json!([300]));
+        assert_eq!(first_raised["raised_target_windows"], json!([1001]));
     }
 }

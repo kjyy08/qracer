@@ -905,13 +905,18 @@ impl MacosAdapter {
         let was_steady_flutter =
             live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
         let deliver_started = Instant::now();
+        let baseline = WindowOrderBaseline {
+            reading: before.clone(),
+            started: deliver_started,
+        };
         let (mut detail, path, fallback_reason) = self
-            .deliver_entry(
+            .deliver_entry_with_baseline(
                 live,
                 req,
                 plan,
                 occlusion.covered_flutter(),
                 req.observe_effect,
+                Some(baseline),
             )
             .await?;
         let deliver_ms = deliver_started.elapsed().as_millis() as u64;
@@ -954,6 +959,19 @@ impl MacosAdapter {
         }
         let disturbance =
             policy::disturbance(stamp.pid, &before, &after, guard::coverage()).for_op(op);
+        if let Some(samples) = detail
+            .get_mut("window_order_samples")
+            .and_then(Value::as_array_mut)
+        {
+            samples.push(json!(policy::WindowOrderSample::from_reading(
+                "after_settle",
+                None,
+                deliver_started.elapsed().as_millis() as u64,
+                stamp.pid,
+                &before,
+                &after,
+            )));
+        }
         detail["guard"] = disturbance.evidence.clone();
         detail["adapter_timing_ms"] = json!({
             "occlusion_check": occlusion_ms,
@@ -1015,6 +1033,19 @@ impl MacosAdapter {
         covered_flutter: bool,
         observe_effect: bool,
     ) -> Result<(Value, InputMode, Option<String>)> {
+        self.deliver_entry_with_baseline(live, req, plan, covered_flutter, observe_effect, None)
+            .await
+    }
+
+    async fn deliver_entry_with_baseline(
+        &self,
+        live: &mut Live,
+        req: &ActRequest,
+        plan: EntryPlan,
+        covered_flutter: bool,
+        observe_effect: bool,
+        window_order_baseline: Option<WindowOrderBaseline>,
+    ) -> Result<(Value, InputMode, Option<String>)> {
         let stamp = live.app.stamp;
         let EntryPlan {
             declared,
@@ -1073,6 +1104,7 @@ impl MacosAdapter {
                             approach: Some(approach),
                             fallback,
                             observe_effect,
+                            window_order_baseline,
                         },
                     )
                 } else {
@@ -1195,7 +1227,7 @@ impl MacosAdapter {
             let job_tracker = tracker.clone();
             let (result, sent) = ax::run(self.config.timeout(), "the action", move |world| {
                 let gate = input::DeliveryGate::open(key, stamp.pid);
-                let result = act_sync(
+                let result = act_sync_with_baseline(
                     world,
                     key,
                     generation,
@@ -1208,6 +1240,7 @@ impl MacosAdapter {
                     input,
                     synthetic_active,
                     Some(job_tracker),
+                    window_order_baseline,
                 );
                 (result, gate.sent())
             })
@@ -2198,6 +2231,12 @@ fn window_number(pid: i32, window: &AXUIElement) -> Step<input::Window> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(in crate::adapter) struct WindowOrderBaseline {
+    pub reading: policy::Reading,
+    pub started: Instant,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::adapter) struct ActivationEffect {
     /// Window newly activated during this action (for cleanup audit).
@@ -2226,6 +2265,39 @@ fn act_sync(
     input: InputMode,
     synthetic_active: Option<input::Window>,
     tracker: Option<crate::activation::ActivationTracker>,
+) -> Step<(Value, ActivationEffect)> {
+    act_sync_with_baseline(
+        world,
+        key,
+        generation,
+        element,
+        op,
+        value,
+        chord,
+        pid,
+        toolkit,
+        input,
+        synthetic_active,
+        tracker,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn act_sync_with_baseline(
+    world: &mut World,
+    key: u64,
+    generation: u64,
+    element: u32,
+    op: ActionOp,
+    value: Option<&str>,
+    chord: Option<&keys::Chord>,
+    pid: i32,
+    toolkit: Toolkit,
+    input: InputMode,
+    synthetic_active: Option<input::Window>,
+    tracker: Option<crate::activation::ActivationTracker>,
+    window_order_baseline: Option<WindowOrderBaseline>,
 ) -> Step<(Value, ActivationEffect)> {
     let el = world.element(key, generation, element)?;
     let what = format!("{} on e{element}", op.as_str());
@@ -2322,7 +2394,7 @@ fn act_sync(
                     tracker,
                 )
             }
-            ActionOp::TypeText | ActionOp::Key => post_keys(
+            ActionOp::TypeText | ActionOp::Key => post_keys_with_baseline(
                 &el,
                 what,
                 op,
@@ -2335,6 +2407,7 @@ fn act_sync(
                 TextConfirm::ChangedAndContains,
                 synthetic_active,
                 tracker,
+                window_order_baseline,
             ),
             ActionOp::Raise => Err(Failure::Other(Error::new(
                 ErrorCode::Unsupported,
@@ -2376,6 +2449,39 @@ fn post_keys(
     confirm: TextConfirm,
     synthetic_active: Option<input::Window>,
     tracker: Option<crate::activation::ActivationTracker>,
+) -> Step<(Value, ActivationEffect)> {
+    post_keys_with_baseline(
+        el,
+        what,
+        op,
+        text,
+        chord,
+        pid,
+        toolkit,
+        app_frontmost,
+        input,
+        confirm,
+        synthetic_active,
+        tracker,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_keys_with_baseline(
+    el: &CFRetained<AXUIElement>,
+    what: &str,
+    op: ActionOp,
+    text: &str,
+    chord: Option<&keys::Chord>,
+    pid: i32,
+    toolkit: Toolkit,
+    app_frontmost: bool,
+    input: InputMode,
+    confirm: TextConfirm,
+    synthetic_active: Option<input::Window>,
+    tracker: Option<crate::activation::ActivationTracker>,
+    window_order_baseline: Option<WindowOrderBaseline>,
 ) -> Step<(Value, ActivationEffect)> {
     let _encoding = input::ModifierEncodingGuard::new(toolkit);
     let steady_active = tracker
@@ -2462,6 +2568,26 @@ fn post_keys(
     } else {
         None
     };
+    let target_window = activation
+        .map(|w| w.number as u32)
+        .or_else(|| window_of(el, what).ok().and_then(|w| ax::window_id(&w)));
+    let total_keys = if chord.is_some() {
+        1
+    } else {
+        input::plan_type_text_strokes(text).len()
+    };
+    let (baseline_reading, sample_started) = match window_order_baseline {
+        Some(baseline) => (baseline.reading, baseline.started),
+        None => (
+            guard::read_window_order_sample(pid, target_window, guard::frontmost_now()),
+            Instant::now(),
+        ),
+    };
+    let mut sampler =
+        policy::WindowOrderSampler::new(pid, baseline_reading, sample_started, total_keys);
+    let after_focus_reading =
+        guard::read_window_order_sample(pid, target_window, sampler.baseline_frontmost());
+    sampler.record("after_focus", None, &after_focus_reading);
     let steady = toolkit.steady_background_activation() && activation.is_some();
     let already_active = steady && steady_active == activation;
     let activate_now = if already_active { None } else { activation };
@@ -2472,8 +2598,11 @@ fn post_keys(
     } else {
         crate::activation::ActivationGuard::track(activate_now, steady, tracker)?
     };
-    if let Some(held) = held {
-        held.renew_after_focus();
+    let renewed = held.is_some_and(|held| held.renew_after_focus());
+    if activate_now.is_some() || renewed {
+        let reading =
+            guard::read_window_order_sample(pid, target_window, sampler.baseline_frontmost());
+        sampler.record("after_activation", None, &reading);
     }
     let pace = if toolkit.synthetic_activation() {
         KEY_PACE
@@ -2487,8 +2616,26 @@ fn post_keys(
     let dispatched = Instant::now();
     let recording = input::EventRecording::start_with_overlay(None);
     let sent = match chord {
-        Some(chord) => input::key(pid, chord),
-        None => input::type_text(pid, text, pace),
+        Some(chord) => input::key(pid, chord).inspect(|()| {
+            if sampler.should_probe_key(0) {
+                let reading = guard::read_window_order_sample(
+                    pid,
+                    target_window,
+                    sampler.baseline_frontmost(),
+                );
+                sampler.record("after_key", Some(0), &reading);
+            }
+        }),
+        None => input::type_text(pid, text, pace, |index| {
+            if sampler.should_probe_key(index) {
+                let reading = guard::read_window_order_sample(
+                    pid,
+                    target_window,
+                    sampler.baseline_frontmost(),
+                );
+                sampler.record("after_key", Some(index), &reading);
+            }
+        }),
     };
     if let Err(mut error) = sent {
         drop(activation_guard);
@@ -2498,6 +2645,7 @@ fn post_keys(
             || error.details["action_dispatched"] == true;
         error = input::dispatch_failure(error, dispatched);
         error.details["events"] = json!(events);
+        error.details["window_order_samples"] = json!(sampler.finish());
         return Err(Failure::Other(error));
     }
     let mut detail = json!({
@@ -2519,6 +2667,12 @@ fn post_keys(
                     activation_guard.acknowledge();
                     detail["activation_acknowledged"] = json!(true);
                 }
+                let reading = guard::read_window_order_sample(
+                    pid,
+                    target_window,
+                    sampler.baseline_frontmost(),
+                );
+                sampler.record("after_confirm", None, &reading);
                 detail["value_observed_at_unix_ms"] = json!(
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -2533,6 +2687,12 @@ fn post_keys(
                 break;
             }
             if Instant::now() >= deadline {
+                let reading = guard::read_window_order_sample(
+                    pid,
+                    target_window,
+                    sampler.baseline_frontmost(),
+                );
+                sampler.record("after_confirm", None, &reading);
                 return Err(Failure::Other(
                     Error::adapter_failed("typed text was not confirmed in the target field")
                         .with_details(json!({
@@ -2540,12 +2700,14 @@ fn post_keys(
                             "value_before": before, "value_after": after,
                             "dispatch_started_at_unix_ms": dispatched_at,
                             "verification_elapsed_ms": dispatched.elapsed().as_millis(),
+                            "window_order_samples": sampler.finish(),
                         })),
                 ));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    detail["window_order_samples"] = json!(sampler.finish());
     if steady {
         activation_guard.keep_active();
     }
@@ -2568,7 +2730,7 @@ fn type_text_for_replace(
     let app_frontmost = world.frontmost_pid() == Some(job.pid);
     let what = format!("set-value on e{}", job.element);
     window_guard::checked(&el, &what, || {
-        post_keys(
+        post_keys_with_baseline(
             &el,
             &what,
             ActionOp::TypeText,
@@ -2581,6 +2743,7 @@ fn type_text_for_replace(
             TextConfirm::CallerVerifies,
             job.synthetic_active,
             job.tracker.clone(),
+            job.window_order_baseline.clone(),
         )
     })
 }

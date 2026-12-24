@@ -25,6 +25,7 @@ pub(in crate::adapter) struct HumanJob {
     pub fallback: bool,
     /// Whether a pointer action waits to see the window change.
     pub observe_effect: bool,
+    pub window_order_baseline: Option<WindowOrderBaseline>,
 }
 
 pub(in crate::adapter) struct HumanDone {
@@ -224,18 +225,22 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     std::thread::sleep(Duration::from_millis(50));
                 };
                 if after.as_deref() != Some(value.as_str()) {
+                    let mut details = json!({
+                        "reason": "value_rejected",
+                        "action_dispatched": true,
+                        "actual": after,
+                        "cleared_by": cleared_by,
+                        "held_length": length,
+                        "input_source": keys::input_source(),
+                    });
+                    if let Some(samples) = detail.get("window_order_samples") {
+                        details["window_order_samples"] = samples.clone();
+                    }
                     return Err(Failure::Other(
                         Error::adapter_failed(format!(
                             "{what}: after select-all and typing, the field does not hold the value"
                         ))
-                        .with_details(json!({
-                            "reason": "value_rejected",
-                            "action_dispatched": true,
-                            "actual": after,
-                            "cleared_by": cleared_by,
-                            "held_length": length,
-                            "input_source": keys::input_source(),
-                        })),
+                        .with_details(details),
                     ));
                 }
                 detail["value_after"] = json!(after);
@@ -436,7 +441,7 @@ fn keys_on(
         ActionOp::Key => Some(keys::parse(value)?),
         _ => None,
     };
-    let (detail, activation) = act_sync(
+    let (detail, activation) = act_sync_with_baseline(
         world,
         job.key,
         job.generation,
@@ -449,6 +454,7 @@ fn keys_on(
         InputMode::Human,
         job.synthetic_active,
         job.tracker.clone(),
+        job.window_order_baseline.clone(),
     )?;
     job.synthetic_active = activation.steady;
     Ok((detail, activation))

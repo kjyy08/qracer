@@ -179,28 +179,16 @@ pub struct Disturbance {
     pub evidence: Value,
 }
 
-pub fn disturbance(
-    target: i32,
-    before: &Reading,
-    after: &Reading,
-    watch: Option<&str>,
-) -> Disturbance {
-    let global_events = match (before.global_events, after.global_events) {
-        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
-        _ => None,
-    };
-    let pointer_moved = match (before.pointer, after.pointer) {
-        (Some((bx, by)), Some((ax, ay))) => Some((ax - bx).hypot(ay - by)),
-        _ => None,
-    };
-    let other_pointer_events = match (before.other_pointer_events, after.other_pointer_events) {
-        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
-        _ => None,
-    };
-    let moved_to_target =
-        |b: Option<i32>, a: Option<i32>| a == Some(target) && b.is_some() && b != Some(target);
-    let front_switched = moved_to_target(before.frontmost, after.frontmost);
-    let focus_taken = front_switched || moved_to_target(before.key_focus, after.key_focus);
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowOrderChange {
+    pub window_raised: bool,
+    pub overtaken_frontmost_windows: Vec<u32>,
+    pub raised_target_windows: Vec<u32>,
+}
+
+/// Computes whether any target window rose above an owner frontmost window
+/// between `before` and `after` while the owner remained frontmost.
+pub fn compare_window_order(target: i32, before: &Reading, after: &Reading) -> WindowOrderChange {
     let mut overtaken_frontmost_windows: Vec<u32> = Vec::new();
     let mut raised_target_windows: Vec<u32> = Vec::new();
     if before.frontmost.is_some()
@@ -240,6 +228,206 @@ pub fn disturbance(
         }
     }
     let window_raised = !overtaken_frontmost_windows.is_empty();
+    WindowOrderChange {
+        window_raised,
+        overtaken_frontmost_windows,
+        raised_target_windows,
+    }
+}
+
+/// Maximum number of window-order samples retained per key-input action.
+pub const MAX_WINDOW_ORDER_SAMPLES: usize = 32;
+
+const FULL_KEY_SAMPLE_PREFIX: usize = 16;
+const TAIL_KEY_PROBE_BUDGET: usize = 16;
+
+/// One privacy-safe window-order sample taken around or between key events.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WindowOrderSample {
+    pub stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub t_ms: u64,
+    pub window_raised: bool,
+    pub overtaken_frontmost_windows: Vec<u32>,
+    pub raised_target_windows: Vec<u32>,
+}
+
+impl WindowOrderSample {
+    pub fn from_reading(
+        stage: &'static str,
+        index: Option<usize>,
+        t_ms: u64,
+        target: i32,
+        before: &Reading,
+        after: &Reading,
+    ) -> Self {
+        let change = compare_window_order(target, before, after);
+        Self {
+            stage,
+            index,
+            t_ms,
+            window_raised: change.window_raised,
+            overtaken_frontmost_windows: change.overtaken_frontmost_windows,
+            raised_target_windows: change.raised_target_windows,
+        }
+    }
+
+    fn same_order_state(&self, other: &Self) -> bool {
+        self.window_raised == other.window_raised
+            && self.overtaken_frontmost_windows == other.overtaken_frontmost_windows
+            && self.raised_target_windows == other.raised_target_windows
+    }
+}
+
+/// Collects bounded, transition-preserving window-order samples across a key
+/// input sequence against a single baseline [`Reading`].
+pub struct WindowOrderSampler {
+    target: i32,
+    baseline: Reading,
+    started: std::time::Instant,
+    total_keys: usize,
+    stride: usize,
+    samples: Vec<WindowOrderSample>,
+    last_probed: Option<WindowOrderSample>,
+    last_probed_retained: bool,
+    first_raised_seen: bool,
+}
+
+impl WindowOrderSampler {
+    pub fn new(
+        target: i32,
+        baseline: Reading,
+        started: std::time::Instant,
+        total_keys: usize,
+    ) -> Self {
+        let stride = if total_keys <= FULL_KEY_SAMPLE_PREFIX {
+            1
+        } else {
+            ((total_keys - FULL_KEY_SAMPLE_PREFIX) / TAIL_KEY_PROBE_BUDGET).max(1)
+        };
+        Self {
+            target,
+            baseline,
+            started,
+            total_keys,
+            stride,
+            samples: Vec::new(),
+            last_probed: None,
+            last_probed_retained: false,
+            first_raised_seen: false,
+        }
+    }
+
+    pub fn baseline_frontmost(&self) -> Option<i32> {
+        self.baseline.frontmost
+    }
+
+    /// Whether keystroke `index` should be queried from the window server.
+    pub fn should_probe_key(&self, index: usize) -> bool {
+        if self.total_keys == 0 || index >= self.total_keys {
+            return false;
+        }
+        let is_first = index == 0;
+        let is_last = index + 1 == self.total_keys;
+        if is_first || is_last {
+            return true;
+        }
+        if self.first_raised_seen {
+            return false;
+        }
+        if self.baseline.frontmost.is_none() || self.baseline.frontmost == Some(self.target) {
+            return false;
+        }
+        index < FULL_KEY_SAMPLE_PREFIX
+            || (index - FULL_KEY_SAMPLE_PREFIX).is_multiple_of(self.stride)
+    }
+
+    pub fn record(&mut self, stage: &'static str, index: Option<usize>, reading: &Reading) {
+        let t_ms = self.started.elapsed().as_millis() as u64;
+        self.record_at(stage, index, t_ms, reading);
+    }
+
+    pub fn record_at(
+        &mut self,
+        stage: &'static str,
+        index: Option<usize>,
+        t_ms: u64,
+        reading: &Reading,
+    ) {
+        let sample = WindowOrderSample::from_reading(
+            stage,
+            index,
+            t_ms,
+            self.target,
+            &self.baseline,
+            reading,
+        );
+        let is_key = stage == "after_key";
+        let is_boundary_key = index.is_some_and(|i| i == 0 || i + 1 == self.total_keys);
+        let state_changed = self
+            .last_probed
+            .as_ref()
+            .is_some_and(|prev| !prev.same_order_state(&sample));
+        let is_first_raise = !self.first_raised_seen && sample.window_raised;
+        if sample.window_raised {
+            self.first_raised_seen = true;
+        }
+
+        let cap = MAX_WINDOW_ORDER_SAMPLES - 1;
+        let retain = !is_key || is_boundary_key || state_changed || is_first_raise;
+        if retain {
+            if (state_changed || is_first_raise)
+                && !self.last_probed_retained
+                && let Some(prev) = self.last_probed.as_ref()
+                && self.samples.len() + 1 < cap
+            {
+                self.samples.push(prev.clone());
+            }
+            if self.samples.len() < cap {
+                self.samples.push(sample.clone());
+                self.last_probed_retained = true;
+            } else {
+                self.last_probed_retained = false;
+            }
+        } else {
+            self.last_probed_retained = false;
+        }
+        self.last_probed = Some(sample);
+    }
+
+    pub fn finish(self) -> Vec<WindowOrderSample> {
+        self.samples
+    }
+}
+
+pub fn disturbance(
+    target: i32,
+    before: &Reading,
+    after: &Reading,
+    watch: Option<&str>,
+) -> Disturbance {
+    let global_events = match (before.global_events, after.global_events) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+    let pointer_moved = match (before.pointer, after.pointer) {
+        (Some((bx, by)), Some((ax, ay))) => Some((ax - bx).hypot(ay - by)),
+        _ => None,
+    };
+    let other_pointer_events = match (before.other_pointer_events, after.other_pointer_events) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+    let moved_to_target =
+        |b: Option<i32>, a: Option<i32>| a == Some(target) && b.is_some() && b != Some(target);
+    let front_switched = moved_to_target(before.frontmost, after.frontmost);
+    let focus_taken = front_switched || moved_to_target(before.key_focus, after.key_focus);
+    let WindowOrderChange {
+        window_raised,
+        overtaken_frontmost_windows,
+        raised_target_windows,
+    } = compare_window_order(target, before, after);
     let order_json = |order: Option<&WindowOrder>| {
         order.map(|w| {
             let targets: Vec<Value> = w
@@ -1542,5 +1730,105 @@ mod tests {
             resolve_in_process_frontmost(Some(42), WindowListFrontmost::Owner(99)),
             None
         );
+    }
+
+    /// Harm if it fails: long-text sampling either probes every key on huge
+    /// strings, loses the first raising key index, or omits clean bracketing
+    /// around the transition.
+    #[test]
+    fn window_order_sampler_brackets_first_raise_and_bounds_long_text_probes() {
+        let below = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: false,
+                windows_above_target: 2,
+                frontmost_windows_above_target: vec![300],
+                frontmost_windows_below_target: vec![],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![300],
+                    frontmost_windows_below: vec![],
+                }],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+        let raised = Reading {
+            window_order: Some(WindowOrder {
+                target_window: 700,
+                frontmost_window: 300,
+                target_above_frontmost: true,
+                windows_above_target: 0,
+                frontmost_windows_above_target: vec![],
+                frontmost_windows_below_target: vec![300],
+                target_windows: vec![TargetWindowOrder {
+                    window: 700,
+                    frontmost_windows_above: vec![],
+                    frontmost_windows_below: vec![300],
+                }],
+            }),
+            ..reading(3, 3, (10.0, 10.0), 0)
+        };
+
+        let mut short = WindowOrderSampler::new(7, below.clone(), std::time::Instant::now(), 6);
+        short.record_at("after_focus", None, 1, &below);
+        let mut probed_indices = Vec::new();
+        for idx in 0..6 {
+            if short.should_probe_key(idx) {
+                probed_indices.push(idx);
+                let r = if idx >= 3 { &raised } else { &below };
+                short.record_at("after_key", Some(idx), 10 + idx as u64 * 40, r);
+            }
+        }
+        assert_eq!(probed_indices, vec![0, 1, 2, 3, 5]);
+        let samples = short.finish();
+        assert_eq!(
+            samples
+                .iter()
+                .map(|s| (s.stage, s.index, s.window_raised))
+                .collect::<Vec<_>>(),
+            vec![
+                ("after_focus", None, false),
+                ("after_key", Some(0), false),
+                ("after_key", Some(2), false),
+                ("after_key", Some(3), true),
+                ("after_key", Some(5), true),
+            ]
+        );
+        assert_eq!(samples[3].overtaken_frontmost_windows, vec![300]);
+        assert_eq!(samples[3].raised_target_windows, vec![700]);
+
+        let mut long = WindowOrderSampler::new(7, below.clone(), std::time::Instant::now(), 200);
+        long.record_at("after_focus", None, 0, &below);
+        let mut long_probes = 0;
+        for idx in 0..200 {
+            if long.should_probe_key(idx) {
+                long_probes += 1;
+                long.record_at("after_key", Some(idx), idx as u64, &below);
+            }
+        }
+        assert!(
+            long_probes <= 36,
+            "expected bounded probes for 200 keys, got {long_probes}"
+        );
+        let long_samples = long.finish();
+        assert_eq!(
+            long_samples
+                .iter()
+                .map(|s| (s.stage, s.index, s.window_raised))
+                .collect::<Vec<_>>(),
+            vec![
+                ("after_focus", None, false),
+                ("after_key", Some(0), false),
+                ("after_key", Some(199), false),
+            ]
+        );
+
+        let fg = reading(7, 7, (10.0, 10.0), 0);
+        let fg_sampler = WindowOrderSampler::new(7, fg, std::time::Instant::now(), 10);
+        let fg_probed: Vec<usize> = (0..10)
+            .filter(|&idx| fg_sampler.should_probe_key(idx))
+            .collect();
+        assert_eq!(fg_probed, vec![0, 9]);
     }
 }

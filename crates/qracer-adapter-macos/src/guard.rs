@@ -589,6 +589,9 @@ pub fn read(frontmost: Option<i32>, key_focus: Option<i32>) -> Reading {
 #[cfg(test)]
 static TEST_READINGS: Mutex<VecDeque<Reading>> = Mutex::new(VecDeque::new());
 
+#[cfg(test)]
+static TEST_SAMPLE_READINGS: Mutex<VecDeque<Reading>> = Mutex::new(VecDeque::new());
+
 fn top_layer0_owner_in(windows: &[WindowEntry]) -> Option<i32> {
     let tuples: Vec<(u32, i32, f64, f64, f64, f64)> = windows
         .iter()
@@ -702,6 +705,52 @@ pub fn read_for_target(
     read_for_target_impl(frontmost, key_focus, target_pid, target_window, true)
 }
 
+/// Lightweight in-process window-order reading for mid-action sampling around
+/// key events. Never spawns `lsappinfo` and skips pointer/global-event queries.
+pub fn read_window_order_sample(
+    target_pid: i32,
+    target_window: Option<u32>,
+    baseline_frontmost: Option<i32>,
+) -> Reading {
+    #[cfg(test)]
+    if let Some(injected) = TEST_SAMPLE_READINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pop_front()
+    {
+        return injected;
+    }
+    #[cfg(test)]
+    if crate::ax::fake::active() {
+        return Reading {
+            frontmost: baseline_frontmost,
+            key_focus: baseline_frontmost,
+            window_order: None,
+            ..Reading::default()
+        };
+    }
+    if baseline_frontmost.is_none() || baseline_frontmost == Some(target_pid) {
+        return Reading {
+            frontmost: baseline_frontmost,
+            key_focus: baseline_frontmost,
+            window_order: None,
+            ..Reading::default()
+        };
+    }
+    let frontmost = frontmost_now();
+    let order = (frontmost == baseline_frontmost)
+        .then(|| {
+            window_entries().and_then(|e| window_order_in(&e, target_pid, target_window, frontmost))
+        })
+        .flatten();
+    Reading {
+        frontmost,
+        key_focus: frontmost,
+        window_order: order,
+        ..Reading::default()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_input {
     use super::*;
@@ -771,6 +820,30 @@ pub(crate) mod test_input {
     impl Drop for Readings {
         fn drop(&mut self) {
             TEST_READINGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    /// Feeds pre-baked readings into [`read_window_order_sample`] in FIFO
+    /// order until dropped.
+    pub(crate) struct WindowOrderSamples;
+
+    impl WindowOrderSamples {
+        pub(crate) fn queue(readings: impl IntoIterator<Item = Reading>) -> Self {
+            let mut slot = TEST_SAMPLE_READINGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            slot.clear();
+            slot.extend(readings);
+            WindowOrderSamples
+        }
+    }
+
+    impl Drop for WindowOrderSamples {
+        fn drop(&mut self) {
+            TEST_SAMPLE_READINGS
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();

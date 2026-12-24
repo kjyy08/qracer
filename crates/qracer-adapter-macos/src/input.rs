@@ -925,40 +925,84 @@ impl Drop for ModifierGuard {
     }
 }
 
-pub fn type_text(pid: i32, text: &str, pace: Duration) -> Result<()> {
-    #[cfg(test)]
-    if crate::ax::fake::with(|s| s.typed(text, pace)).is_some() {
-        return Ok(());
-    }
-    let source = source();
-    let source = source.as_deref();
+pub enum TypeStroke {
+    Ansi {
+        code: u16,
+        units: [u16; 2],
+        len: usize,
+        flags: u64,
+    },
+    Unicode(Vec<u16>),
+}
+
+pub fn plan_type_text_strokes(text: &str) -> Vec<TypeStroke> {
+    let mut strokes = Vec::new();
     let mut chunk: Vec<u16> = Vec::new();
-    let flush = |chunk: &mut Vec<u16>| -> Result<()> {
-        if !chunk.is_empty() {
-            stroke(pid, source, 0, Some(chunk), 0)?;
-            std::thread::sleep(pace);
-            chunk.clear();
-        }
-        Ok(())
-    };
     let mut buffer = [0u16; 2];
     for c in text.chars() {
         let units = c.encode_utf16(&mut buffer);
         match keys::ansi(c) {
             Some((code, flags)) => {
-                flush(&mut chunk)?;
-                stroke(pid, source, code, Some(units), flags)?;
-                std::thread::sleep(pace);
+                if !chunk.is_empty() {
+                    strokes.push(TypeStroke::Unicode(std::mem::take(&mut chunk)));
+                }
+                let mut copied = [0u16; 2];
+                copied[..units.len()].copy_from_slice(units);
+                strokes.push(TypeStroke::Ansi {
+                    code,
+                    units: copied,
+                    len: units.len(),
+                    flags,
+                });
             }
             None => {
                 if chunk.len() + units.len() > 16 {
-                    flush(&mut chunk)?;
+                    strokes.push(TypeStroke::Unicode(std::mem::take(&mut chunk)));
                 }
                 chunk.extend_from_slice(units);
             }
         }
     }
-    flush(&mut chunk)
+    if !chunk.is_empty() {
+        strokes.push(TypeStroke::Unicode(chunk));
+    }
+    strokes
+}
+
+pub fn type_text(
+    pid: i32,
+    text: &str,
+    pace: Duration,
+    mut on_stroke: impl FnMut(usize),
+) -> Result<()> {
+    let strokes = plan_type_text_strokes(text);
+    #[cfg(test)]
+    if crate::ax::fake::with(|s| s.typed(text, pace)).is_some() {
+        for index in 0..strokes.len() {
+            on_stroke(index);
+        }
+        return Ok(());
+    }
+    let source = source();
+    let source = source.as_deref();
+    for (index, item) in strokes.into_iter().enumerate() {
+        match item {
+            TypeStroke::Ansi {
+                code,
+                units,
+                len,
+                flags,
+            } => {
+                stroke(pid, source, code, Some(&units[..len]), flags)?;
+            }
+            TypeStroke::Unicode(units) => {
+                stroke(pid, source, 0, Some(&units), 0)?;
+            }
+        }
+        std::thread::sleep(pace);
+        on_stroke(index);
+    }
+    Ok(())
 }
 
 pub fn key(pid: i32, chord: &Chord) -> Result<()> {
@@ -1721,5 +1765,23 @@ pub(crate) mod tests {
         assert_eq!(error.details["reason"], "user_intervention");
         assert_eq!(error.details["action_dispatched"], false);
         assert_eq!(error.details["phase"], "pre_action_validation");
+    }
+
+    /// Harm if it fails: planned stroke count diverges from actual Unicode/ANSI
+    /// dispatch chunks, misindexing inter-key window-order samples.
+    #[test]
+    fn type_text_stroke_planning_groups_unicode_chunks_and_splits_ansi() {
+        assert!(plan_type_text_strokes("").is_empty());
+        assert_eq!(plan_type_text_strokes("abc").len(), 3);
+        let mixed = plan_type_text_strokes("한글ab");
+        assert_eq!(mixed.len(), 3);
+        assert!(matches!(mixed[0], TypeStroke::Unicode(ref u) if u.len() == 2));
+        assert!(matches!(mixed[1], TypeStroke::Ansi { .. }));
+        assert!(matches!(mixed[2], TypeStroke::Ansi { .. }));
+        let long_unicode = "한".repeat(17);
+        let chunked = plan_type_text_strokes(&long_unicode);
+        assert_eq!(chunked.len(), 2);
+        assert!(matches!(chunked[0], TypeStroke::Unicode(ref u) if u.len() == 16));
+        assert!(matches!(chunked[1], TypeStroke::Unicode(ref u) if u.len() == 1));
     }
 }

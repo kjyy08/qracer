@@ -149,8 +149,14 @@ pub(super) fn run(
         .map_err(without_events)?;
         activation = effect;
         detail["text_delivery"] = json!("keyboard");
-        for field in ["input_source", "synthetic_activation"] {
-            detail[field] = sent[field].clone();
+        for field in [
+            "input_source",
+            "synthetic_activation",
+            "window_order_samples",
+        ] {
+            if !sent[field].is_null() {
+                detail[field] = sent[field].clone();
+            }
         }
     } else {
         detail["text_delivery"] = json!("AXSelectedText");

@@ -620,6 +620,12 @@ const DETAIL: &[&str] = &[
     "set_focus_guard.focus_taken",
     "set_focus_guard.overtaken_frontmost_windows",
     "set_focus_guard.raised_target_windows",
+    "window_order_samples[].stage",
+    "window_order_samples[].index",
+    "window_order_samples[].t_ms",
+    "window_order_samples[].window_raised",
+    "window_order_samples[].overtaken_frontmost_windows",
+    "window_order_samples[].raised_target_windows",
 ];
 
 /// Error details kept whenever privacy rules apply.
@@ -721,6 +727,12 @@ const ERROR_DETAILS: &[&str] = &[
     "set_focus_guard.focus_taken",
     "set_focus_guard.overtaken_frontmost_windows",
     "set_focus_guard.raised_target_windows",
+    "window_order_samples[].stage",
+    "window_order_samples[].index",
+    "window_order_samples[].t_ms",
+    "window_order_samples[].window_raised",
+    "window_order_samples[].overtaken_frontmost_windows",
+    "window_order_samples[].raised_target_windows",
     "prior_error.code",
     "prior_error.reason",
     "prior_error.phase",
@@ -756,11 +768,23 @@ const ERROR_DETAILS: &[&str] = &[
     "detail.partial_detail.set_focus_guard.focus_taken",
     "detail.partial_detail.set_focus_guard.overtaken_frontmost_windows",
     "detail.partial_detail.set_focus_guard.raised_target_windows",
+    "detail.partial_detail.window_order_samples[].stage",
+    "detail.partial_detail.window_order_samples[].index",
+    "detail.partial_detail.window_order_samples[].t_ms",
+    "detail.partial_detail.window_order_samples[].window_raised",
+    "detail.partial_detail.window_order_samples[].overtaken_frontmost_windows",
+    "detail.partial_detail.window_order_samples[].raised_target_windows",
     "detail.set_focus_guard.window_raised",
     "detail.set_focus_guard.front_switched",
     "detail.set_focus_guard.focus_taken",
     "detail.set_focus_guard.overtaken_frontmost_windows",
     "detail.set_focus_guard.raised_target_windows",
+    "detail.window_order_samples[].stage",
+    "detail.window_order_samples[].index",
+    "detail.window_order_samples[].t_ms",
+    "detail.window_order_samples[].window_raised",
+    "detail.window_order_samples[].overtaken_frontmost_windows",
+    "detail.window_order_samples[].raised_target_windows",
 ];
 
 /// Verification fields kept whenever privacy rules apply (`value_after`
@@ -2389,5 +2413,190 @@ mod tests {
             json!({"reason": REDACTED, "selection": {"text": REDACTED, "start": 0}})
         );
         assert_eq!(verification["basis"], json!(["expect_met"]));
+    }
+
+    /// Harm if it fails: inter-key window-order diagnostic samples are stripped
+    /// under `TargetUnverified`, `SensitiveTarget`, or `Explicit` privacy
+    /// filtering (or leak typed text through extra sample fields), leaving
+    /// macOS `type-text` `window_raised` investigations blind.
+    #[test]
+    fn window_order_samples_survive_privacy_filters_without_leaking_secret_text() {
+        let action = json!({
+            "session": "S1",
+            "ref": "@2:e5",
+            "op": "type-text",
+            "input": "human",
+            "value": MARK,
+        });
+        let raw_samples = json!([
+            {
+                "stage": "after_focus",
+                "t_ms": 1,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+                "typed_char": MARK,
+            },
+            {
+                "stage": "after_key",
+                "index": 0,
+                "t_ms": 41,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+            },
+            {
+                "stage": "after_key",
+                "index": 2,
+                "t_ms": 122,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+            {
+                "stage": "after_settle",
+                "t_ms": 280,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+        ]);
+        let expected_samples = json!([
+            {
+                "stage": "after_focus",
+                "t_ms": 1,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+            },
+            {
+                "stage": "after_key",
+                "index": 0,
+                "t_ms": 41,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+            },
+            {
+                "stage": "after_key",
+                "index": 2,
+                "t_ms": 122,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+            {
+                "stage": "after_settle",
+                "t_ms": 280,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+        ]);
+
+        let mut reply_detail = json!({
+            "delivery": {"status": "adapter_returned"},
+            "typed": MARK,
+            "window_order_samples": raw_samples.clone(),
+        });
+        let mut reply_verification = json!({"verdict": "verified", "value_after": MARK});
+        withhold_from_reply(&action, &mut reply_detail, &mut reply_verification);
+        assert!(!reply_detail.to_string().contains(MARK), "{reply_detail}");
+        assert_eq!(reply_detail["window_order_samples"], expected_samples);
+
+        let window_raised_error = || {
+            Error::new(
+                ErrorCode::AdapterFailed,
+                format!("type-text raised window while typing {MARK}"),
+            )
+            .with_details(json!({
+                "reason": "window_raised",
+                "action_dispatched": true,
+                "phase": "post_action_guard",
+                "retry": "observe_only",
+                "guard": {
+                    "window_raised": true,
+                    "window_order": {
+                        "overtaken_frontmost_windows": [300],
+                        "raised_target_windows": [1001],
+                    },
+                },
+                "window_order_samples": raw_samples.clone(),
+                "detail": {
+                    "value_after": MARK,
+                    "window_order_samples": raw_samples.clone(),
+                    "partial_detail": {
+                        "value_after": MARK,
+                        "window_order_samples": raw_samples.clone(),
+                    },
+                },
+            }))
+        };
+
+        for reason in [
+            Reason::TargetUnverified,
+            Reason::Explicit,
+            Reason::SensitiveTarget,
+        ] {
+            let mut err_reply = window_raised_error();
+            withhold_from_action_error(&action, &StepPrivacy::of(reason), &mut err_reply);
+            let err_reply_json = serde_json::to_string(&err_reply).unwrap();
+            assert!(
+                !err_reply_json.contains(MARK),
+                "{reason:?}: {err_reply_json}"
+            );
+            assert_eq!(
+                err_reply.details["window_order_samples"], expected_samples,
+                "{reason:?}: {err_reply:?}"
+            );
+            assert_eq!(
+                err_reply.details["detail"]["window_order_samples"], expected_samples,
+                "{reason:?}: {err_reply:?}"
+            );
+            assert_eq!(
+                err_reply.details["detail"]["partial_detail"]["window_order_samples"],
+                expected_samples,
+                "{reason:?}: {err_reply:?}"
+            );
+
+            let mut ok_record = step("act", action.clone());
+            ok_record.detail = Some(json!({
+                "typed": MARK,
+                "window_order_samples": raw_samples.clone(),
+            }));
+            ok_record.privacy = Some(StepPrivacy::of(reason));
+            sanitize_step(&mut ok_record);
+            let ok_text = text_of(&ok_record);
+            assert!(!ok_text.contains(MARK), "{reason:?}: {ok_text}");
+            assert_eq!(
+                ok_record.detail.as_ref().unwrap()["window_order_samples"],
+                expected_samples,
+                "{reason:?}: {ok_text}"
+            );
+            let again = ok_record.clone();
+            sanitize_step(&mut ok_record);
+            assert_eq!(ok_record, again, "{reason:?}: idempotent");
+
+            let mut err_record = step("act", action.clone());
+            err_record.result = StepResult::failed(window_raised_error());
+            err_record.privacy = Some(StepPrivacy::of(reason));
+            sanitize_step(&mut err_record);
+            let err_text = text_of(&err_record);
+            assert!(!err_text.contains(MARK), "{reason:?}: {err_text}");
+            let recorded_details = &err_record.result.error.as_ref().unwrap().details;
+            assert_eq!(
+                recorded_details["window_order_samples"], expected_samples,
+                "{reason:?}: {recorded_details}"
+            );
+            assert_eq!(
+                recorded_details["detail"]["window_order_samples"], expected_samples,
+                "{reason:?}: {recorded_details}"
+            );
+            assert_eq!(
+                recorded_details["detail"]["partial_detail"]["window_order_samples"],
+                expected_samples,
+                "{reason:?}: {recorded_details}"
+            );
+        }
     }
 }
