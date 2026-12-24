@@ -742,6 +742,63 @@ async fn human_set_value_accepts_same_value_while_type_text_still_requires_chang
     .unwrap();
 }
 
+/// Harm if it fails: a set-value whose keys already reached the app reports
+/// `action_dispatched: null`, so a caller cannot tell the input was sent and
+/// may type the value a second time.
+#[tokio::test]
+async fn human_set_value_rejected_after_typing_reports_the_keys_as_dispatched() {
+    let f = Harness::new(Some(1), Some(3), false).await;
+    let key = f.adapter.key;
+    ax::run(
+        Duration::from_secs(5),
+        "human set-value rejected after typing",
+        move |world| {
+            for toolkit in [Toolkit::AppKit, Toolkit::Flutter] {
+                let el = world.element(key, 1, 4).unwrap();
+                ax::set_attribute(&el, "AXRole", &CFString::from_str("AXTextField")).unwrap();
+                ax::set_attribute(&el, "AXValue", &CFString::from_str("그대로")).unwrap();
+                ax::set_attribute(&el, "AXFocused", CFBoolean::new(true)).unwrap();
+                let rejected = human_sync(
+                    world,
+                    HumanJob {
+                        key,
+                        generation: 1,
+                        pid: std::process::id() as i32,
+                        element: 4,
+                        op: ActionOp::SetValue,
+                        value: Some("다른값".into()),
+                        selector: None,
+                        toolkit,
+                        covered_flutter: false,
+                        synthetic_active: None,
+                        tracker: None,
+                        approach: None,
+                        fallback: true,
+                        observe_effect: true,
+                    },
+                );
+                match rejected {
+                    Err(Failure::Other(error)) => {
+                        assert_eq!(error.code, ErrorCode::AdapterFailed, "{toolkit:?}");
+                        assert_eq!(error.details["reason"], "value_rejected", "{toolkit:?}");
+                        assert_eq!(
+                            error.details["action_dispatched"], true,
+                            "{toolkit:?}: {error:?}"
+                        );
+                    }
+                    Ok(done) => panic!(
+                        "{toolkit:?}: unmatched set-value was accepted: {:?}",
+                        done.detail
+                    ),
+                    Err(other) => panic!("{toolkit:?}: unexpected failure: {other:?}"),
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+}
+
 impl Harness {
     async fn cache(&self, rechecks: u32) {
         let key = self.adapter.key;

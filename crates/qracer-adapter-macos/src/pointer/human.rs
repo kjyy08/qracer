@@ -230,6 +230,7 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                         ))
                         .with_details(json!({
                             "reason": "value_rejected",
+                            "action_dispatched": true,
                             "actual": after,
                             "cleared_by": cleared_by,
                             "held_length": length,
