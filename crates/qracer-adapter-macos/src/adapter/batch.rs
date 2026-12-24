@@ -50,10 +50,16 @@ impl MacosAdapter {
         let _invalidate = InvalidateAfter(live.changes);
         let was_steady_flutter =
             live.toolkit == Toolkit::Flutter && live.activation.steady().is_some();
+        let batch_started = Instant::now();
+        let baseline = WindowOrderBaseline {
+            reading: before.clone(),
+            started: batch_started,
+        };
         let mut sequence = Sequence {
             adapter: self,
             live,
             covered_flutter: occlusion.covered_flutter(),
+            baseline,
         };
         let run_result = batch::run_sequence(req, &mut sequence).await;
         let count = req.items.len();
@@ -86,6 +92,15 @@ impl MacosAdapter {
                         .or_else(|| live.activation.last_window().map(|w| w.number as u32))
                         .or(target_window);
                     let after = self.reading(stamp.pid, target_window_after).await;
+                    let after_settle = json!(policy::WindowOrderSample::from_reading(
+                        "after_settle",
+                        None,
+                        batch_started.elapsed().as_millis() as u64,
+                        stamp.pid,
+                        &before,
+                        &after,
+                    ));
+                    append_batch_error_after_settle(&mut error.details, after_settle);
                     if self.watch_person(after.frontmost).await.is_some() {
                         self.release_steady_activation(live).await;
                     }
@@ -96,9 +111,19 @@ impl MacosAdapter {
                             policy::disturbance(stamp.pid, &before, &after, guard::coverage())
                                 .for_ops(&ops);
                         error.details["guard"] = disturbance.evidence.clone();
+                        let mut partial_detail =
+                            error.details.get("detail").cloned().unwrap_or(Value::Null);
+                        if let Some(samples) = error.details.get("window_order_samples") {
+                            if !partial_detail.is_object() {
+                                partial_detail = json!({});
+                            }
+                            if partial_detail.get("window_order_samples").is_none() {
+                                partial_detail["window_order_samples"] = samples.clone();
+                            }
+                        }
                         let batch_detail = json!({
                             "guard": disturbance.evidence,
-                            "partial_detail": error.details.get("detail").cloned().unwrap_or(Value::Null),
+                            "partial_detail": partial_detail,
                         });
                         if let Err(guard_error) = disturbance.check_after_batch_dispatch(
                             ops[0],
@@ -144,6 +169,20 @@ impl MacosAdapter {
             .or_else(|| live.activation.last_window().map(|w| w.number as u32))
             .or(target_window);
         let after = self.reading(stamp.pid, target_window_after).await;
+        if let Some(samples) = outcome.steps.iter_mut().rev().find_map(|step| {
+            step.detail
+                .get_mut("window_order_samples")
+                .and_then(Value::as_array_mut)
+        }) {
+            samples.push(json!(policy::WindowOrderSample::from_reading(
+                "after_settle",
+                None,
+                batch_started.elapsed().as_millis() as u64,
+                stamp.pid,
+                &before,
+                &after,
+            )));
+        }
         if self.watch_person(after.frontmost).await.is_some() {
             self.release_steady_activation(live).await;
         }
@@ -223,10 +262,42 @@ fn at_entry(error: Error, index: usize) -> Error {
     error
 }
 
+fn append_batch_error_after_settle(details: &mut Value, sample: Value) {
+    if let Some(samples) = details
+        .get_mut("window_order_samples")
+        .and_then(Value::as_array_mut)
+    {
+        samples.push(sample);
+        return;
+    }
+    if let Some(samples) = details
+        .get_mut("detail")
+        .and_then(|detail| detail.get_mut("window_order_samples"))
+        .and_then(Value::as_array_mut)
+    {
+        samples.push(sample);
+        return;
+    }
+    if let Some(samples) = details
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .and_then(|steps| {
+            steps.iter_mut().rev().find_map(|step| {
+                step.get_mut("detail")
+                    .and_then(|detail| detail.get_mut("window_order_samples"))
+                    .and_then(Value::as_array_mut)
+            })
+        })
+    {
+        samples.push(sample);
+    }
+}
+
 struct Sequence<'a> {
     adapter: &'a MacosAdapter,
     live: &'a mut Live,
     covered_flutter: bool,
+    baseline: WindowOrderBaseline,
 }
 
 #[async_trait]
@@ -242,7 +313,14 @@ impl Deliver for Sequence<'_> {
         let plan = self.adapter.entry_plan(&req)?;
         let (detail, path, fallback_reason) = self
             .adapter
-            .deliver_entry(self.live, &req, plan, self.covered_flutter, false)
+            .deliver_entry(
+                self.live,
+                &req,
+                plan,
+                self.covered_flutter,
+                false,
+                Some(self.baseline.clone()),
+            )
             .await?;
         Ok(Some(ActOutcome {
             input_class: input_class_of(path, &detail),

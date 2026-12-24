@@ -21,6 +21,7 @@ pub(super) fn run(
     app_frontmost: bool,
     synthetic_active: Option<input::Window>,
     tracker: Option<crate::activation::ActivationTracker>,
+    window_order_baseline: Option<WindowOrderBaseline>,
 ) -> Step<(Value, ActivationEffect)> {
     let edit = TextEdit::parse(op, value)?;
     let text = |name: &str| ax::text_attribute(el, name).map_err(ax_step(what));
@@ -128,24 +129,25 @@ pub(super) fn run(
     });
     if keyboard {
         let chord = with.is_empty().then(|| keys::parse("Delete")).transpose()?;
-        let (sent, effect) = post_keys(
+        let (sent, effect) = post_keys_with_baseline(KeyDelivery {
             el,
             what,
-            if with.is_empty() {
+            op: if with.is_empty() {
                 ActionOp::Key
             } else {
                 ActionOp::TypeText
             },
-            with,
-            chord.as_ref(),
+            text: with,
+            chord: chord.as_ref(),
             pid,
             toolkit,
             app_frontmost,
-            InputMode::Human,
-            TextConfirm::CallerVerifiesFocused,
+            input: InputMode::Human,
+            confirm: TextConfirm::CallerVerifiesFocused,
             synthetic_active,
             tracker,
-        )
+            window_order_baseline,
+        })
         .map_err(without_events)?;
         activation = effect;
         detail["text_delivery"] = json!("keyboard");
@@ -281,6 +283,9 @@ fn verify(el: &AXUIElement, before: &str, expected: &str, sent: &Value) -> Step<
     error.details["text_delivery"] = sent["text_delivery"].clone();
     if let Some(code) = sent.get("ax_error") {
         error.details["ax_error"] = code.clone();
+    }
+    if let Some(samples) = sent.get("window_order_samples") {
+        error.details["window_order_samples"] = samples.clone();
     }
     Err(Failure::Other(error))
 }

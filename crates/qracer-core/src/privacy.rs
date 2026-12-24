@@ -603,6 +603,12 @@ const DETAIL: &[&str] = &[
     "batch.steps[].input_path",
     "batch.steps[].fallback_reason",
     "batch.steps[].foreground_switched",
+    "batch.steps[].detail.window_order_samples[].stage",
+    "batch.steps[].detail.window_order_samples[].index",
+    "batch.steps[].detail.window_order_samples[].t_ms",
+    "batch.steps[].detail.window_order_samples[].window_raised",
+    "batch.steps[].detail.window_order_samples[].overtaken_frontmost_windows",
+    "batch.steps[].detail.window_order_samples[].raised_target_windows",
     "guard.window_raised",
     "guard.frontmost.before",
     "guard.frontmost.after",
@@ -710,6 +716,12 @@ const ERROR_DETAILS: &[&str] = &[
     "steps[].input_path",
     "steps[].fallback_reason",
     "steps[].foreground_switched",
+    "steps[].detail.window_order_samples[].stage",
+    "steps[].detail.window_order_samples[].index",
+    "steps[].detail.window_order_samples[].t_ms",
+    "steps[].detail.window_order_samples[].window_raised",
+    "steps[].detail.window_order_samples[].overtaken_frontmost_windows",
+    "steps[].detail.window_order_samples[].raised_target_windows",
     "guard.window_raised",
     "guard.frontmost.before",
     "guard.frontmost.after",
@@ -760,6 +772,12 @@ const ERROR_DETAILS: &[&str] = &[
     "detail.steps[].input_path",
     "detail.steps[].fallback_reason",
     "detail.steps[].foreground_switched",
+    "detail.steps[].detail.window_order_samples[].stage",
+    "detail.steps[].detail.window_order_samples[].index",
+    "detail.steps[].detail.window_order_samples[].t_ms",
+    "detail.steps[].detail.window_order_samples[].window_raised",
+    "detail.steps[].detail.window_order_samples[].overtaken_frontmost_windows",
+    "detail.steps[].detail.window_order_samples[].raised_target_windows",
     "detail.partial_detail.cleared_by",
     "detail.partial_detail.verified",
     "detail.partial_detail.stale",
@@ -805,6 +823,23 @@ const VERIFICATION: &[&str] = &[
     "settle.observation_ms",
     "settle.overrun_ms",
 ];
+
+/// Safe non-text sample paths extracted from a step's `detail` when building
+/// batch error facts or filtering evidence.
+const WINDOW_ORDER_SAMPLE_PATHS: &[&str] = &[
+    "window_order_samples[].stage",
+    "window_order_samples[].index",
+    "window_order_samples[].t_ms",
+    "window_order_samples[].window_raised",
+    "window_order_samples[].overtaken_frontmost_windows",
+    "window_order_samples[].raised_target_windows",
+];
+
+/// Returns only the privacy-safe `window_order_samples` fields from `detail`,
+/// or `Value::Null` when none are present.
+pub(crate) fn keep_window_order_samples(detail: &Value) -> Value {
+    keep_paths(detail, WINDOW_ORDER_SAMPLE_PATHS)
+}
 
 /// Returns a copy of `value` with only the fields `paths` name. A path is
 /// `key`, `key.sub` or `list[].sub` (the field of every item of a list).
@@ -2597,6 +2632,219 @@ mod tests {
                 expected_samples,
                 "{reason:?}: {recorded_details}"
             );
+        }
+    }
+
+    /// Harm if it fails: batch `act --actions` strips `window_order_samples`
+    /// from `batch.steps[].detail` on success or from `steps[].detail` /
+    /// `detail.steps[].detail` on `window_raised` errors under privacy rules,
+    /// or leaks typed secrets alongside those samples.
+    #[test]
+    fn batch_window_order_samples_survive_privacy_filters_without_secret_leak() {
+        let action = json!({
+            "session": "S1",
+            "request_id": "b-diag",
+            "actions": [
+                {"op": "click", "ref": "@2:e4"},
+                {"op": "type-text", "ref": "@2:e5", "value": MARK, "input": "human"},
+            ],
+        });
+        let raw_samples = json!([
+            {
+                "stage": "after_focus",
+                "t_ms": 1,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+                "typed_char": MARK,
+            },
+            {
+                "stage": "after_key",
+                "index": 1,
+                "t_ms": 82,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+            {
+                "stage": "after_settle",
+                "t_ms": 240,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+        ]);
+        let expected_samples = json!([
+            {
+                "stage": "after_focus",
+                "t_ms": 1,
+                "window_raised": false,
+                "overtaken_frontmost_windows": [],
+                "raised_target_windows": [],
+            },
+            {
+                "stage": "after_key",
+                "index": 1,
+                "t_ms": 82,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+            {
+                "stage": "after_settle",
+                "t_ms": 240,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            },
+        ]);
+        let raw_batch_detail = json!({
+            "delivery": {"status": "adapter_returned"},
+            "batch": {
+                "count": 2,
+                "dispatched_count": 2,
+                "steps": [
+                    {
+                        "index": 0,
+                        "op": "click",
+                        "status": "dispatched",
+                        "started_ms": 0,
+                        "ended_ms": 10,
+                        "detail": {"at": {"x": 1, "y": 2}},
+                    },
+                    {
+                        "index": 1,
+                        "op": "type-text",
+                        "status": "dispatched",
+                        "started_ms": 10,
+                        "ended_ms": 240,
+                        "detail": {
+                            "value_after": MARK,
+                            "window_order_samples": raw_samples.clone(),
+                        },
+                    },
+                ],
+            },
+        });
+
+        let mut ok_reply = raw_batch_detail.clone();
+        let mut ok_verif = json!({"verdict": "unknown", "value_after": MARK});
+        withhold_from_reply(&action, &mut ok_reply, &mut ok_verif);
+        assert!(!ok_reply.to_string().contains(MARK), "{ok_reply}");
+        assert!(ok_reply["batch"]["steps"][0].get("detail").is_none());
+        assert_eq!(
+            ok_reply["batch"]["steps"][1]["detail"]["window_order_samples"],
+            expected_samples
+        );
+
+        let batch_error = || {
+            Error::new(
+                ErrorCode::AdapterFailed,
+                format!("batch window raised while typing {MARK}"),
+            )
+            .with_details(json!({
+                "reason": "window_raised",
+                "action_dispatched": true,
+                "phase": "post_action_guard",
+                "retry": "observe_only",
+                "count": 2,
+                "dispatched_count": 2,
+                "failed_index": 2,
+                "batch_state": "complete",
+                "steps": [
+                    {"index": 0, "op": "click", "status": "dispatched", "started_ms": 0, "ended_ms": 10},
+                    {
+                        "index": 1,
+                        "op": "type-text",
+                        "status": "dispatched",
+                        "started_ms": 10,
+                        "ended_ms": 240,
+                        "detail": {
+                            "value_after": MARK,
+                            "window_order_samples": raw_samples.clone(),
+                        },
+                    },
+                ],
+                "detail": {
+                    "guard": {"window_raised": true},
+                    "steps": [
+                        {"index": 0, "op": "click", "status": "dispatched", "started_ms": 0, "ended_ms": 10},
+                        {
+                            "index": 1,
+                            "op": "type-text",
+                            "status": "dispatched",
+                            "started_ms": 10,
+                            "ended_ms": 240,
+                            "detail": {
+                                "value_after": MARK,
+                                "window_order_samples": raw_samples.clone(),
+                            },
+                        },
+                    ],
+                },
+            }))
+        };
+
+        for reason in [
+            Reason::TargetUnverified,
+            Reason::Explicit,
+            Reason::SensitiveTarget,
+        ] {
+            let mut ok_step = step("act", action.clone());
+            ok_step.detail = Some(raw_batch_detail.clone());
+            ok_step.privacy = Some(StepPrivacy::of(reason));
+            sanitize_step(&mut ok_step);
+            let ok_text = text_of(&ok_step);
+            assert!(!ok_text.contains(MARK), "{reason:?}: {ok_text}");
+            assert!(
+                ok_step.detail.as_ref().unwrap()["batch"]["steps"][0]
+                    .get("detail")
+                    .is_none()
+            );
+            assert_eq!(
+                ok_step.detail.as_ref().unwrap()["batch"]["steps"][1]["detail"]["window_order_samples"],
+                expected_samples,
+                "{reason:?}: {ok_text}"
+            );
+            let again = ok_step.clone();
+            sanitize_step(&mut ok_step);
+            assert_eq!(ok_step, again, "{reason:?}: idempotent");
+
+            let mut err_reply = batch_error();
+            withhold_from_action_error(&action, &StepPrivacy::of(reason), &mut err_reply);
+            let err_reply_json = serde_json::to_string(&err_reply).unwrap();
+            assert!(
+                !err_reply_json.contains(MARK),
+                "{reason:?}: {err_reply_json}"
+            );
+            assert_eq!(
+                err_reply.details["steps"][1]["detail"]["window_order_samples"], expected_samples,
+                "{reason:?}: {err_reply:?}"
+            );
+            assert_eq!(
+                err_reply.details["detail"]["steps"][1]["detail"]["window_order_samples"],
+                expected_samples,
+                "{reason:?}: {err_reply:?}"
+            );
+
+            let mut err_step = step("act", action.clone());
+            err_step.result = StepResult::failed(batch_error());
+            err_step.privacy = Some(StepPrivacy::of(reason));
+            sanitize_step(&mut err_step);
+            let err_text = text_of(&err_step);
+            assert!(!err_text.contains(MARK), "{reason:?}: {err_text}");
+            let recorded = &err_step.result.error.as_ref().unwrap().details;
+            assert_eq!(
+                recorded["steps"][1]["detail"]["window_order_samples"], expected_samples,
+                "{reason:?}: {recorded}"
+            );
+            assert_eq!(
+                recorded["detail"]["steps"][1]["detail"]["window_order_samples"], expected_samples,
+                "{reason:?}: {recorded}"
+            );
+            let err_again = err_step.clone();
+            sanitize_step(&mut err_step);
+            assert_eq!(err_step, err_again, "{reason:?}: idempotent");
         }
     }
 }

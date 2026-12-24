@@ -445,3 +445,197 @@ async fn a_mid_batch_error_after_dispatch_still_runs_the_z_order_guard() {
         "{error:?}"
     );
 }
+
+/// Harm if it fails: batch `act --actions` drops the pre-batch baseline,
+/// omits `after_settle`, or loses inter-key `window_order_samples` on
+/// complete or partial `window_raised` batch failures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_type_text_uses_batch_baseline_and_preserves_window_order_samples_across_outcomes() {
+    let f = Harness::new(Some(1), Some(3), false).await;
+    let owner_pid = (std::process::id() as i32) + 99;
+    let below = policy::Reading {
+        frontmost: Some(owner_pid),
+        key_focus: Some(owner_pid),
+        pointer: Some((10.0, 10.0)),
+        global_events: Some(0),
+        other_pointer_events: Some(0),
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: false,
+            windows_above_target: 2,
+            frontmost_windows_above_target: vec![300],
+            frontmost_windows_below_target: vec![],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![300],
+                frontmost_windows_below: vec![],
+            }],
+        }),
+    };
+    let raised = policy::Reading {
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: true,
+            windows_above_target: 0,
+            frontmost_windows_above_target: vec![],
+            frontmost_windows_below_target: vec![300],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![],
+                frontmost_windows_below: vec![300],
+            }],
+        }),
+        ..below.clone()
+    };
+
+    ax::run(Duration::from_secs(2), "setup batch text field", |_| {
+        ax::fake::with(|s| {
+            s.put_text(3, "AXRole", "AXTextField");
+            s.put_text(3, "AXValue", "");
+            s.typing_target = Some(3);
+        })
+        .unwrap();
+        let field = ax::fake::with(|s| s.nodes[3].clone()).unwrap();
+        ax::set_attribute(&field, "AXFocused", CFBoolean::new(true)).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let type_item = |text: &str| BatchItem::Act {
+        target: ActTarget::Element { element: 4 },
+        op: ActionOp::TypeText,
+        value: Some(text.into()),
+        scroll: None,
+        input: InputMode::Human,
+    };
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), below.clone()]);
+        let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            below.clone(),
+        ]);
+        let outcome = f
+            .adapter
+            .act_batch(request(&f, vec![type_item("abc")]))
+            .await
+            .unwrap();
+        let samples = outcome.steps[0].detail["window_order_samples"]
+            .as_array()
+            .expect("batch success must keep window_order_samples on key step");
+        assert!(
+            samples.iter().any(|s| s["stage"] == "after_focus"),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|s| s["stage"] == "after_key" && s["index"] == 0),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|s| s["stage"] == "after_key" && s["index"] == 2),
+            "{samples:?}"
+        );
+        assert!(
+            samples.last().is_some_and(|s| s["stage"] == "after_settle"),
+            "{samples:?}"
+        );
+    }
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+        let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+            below.clone(),
+            below.clone(),
+            raised.clone(),
+            raised.clone(),
+            raised.clone(),
+        ]);
+        let error = f
+            .adapter
+            .act_batch(request(&f, vec![type_item("def")]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AdapterFailed);
+        assert_eq!(error.details["reason"], "window_raised");
+        assert_eq!(error.details["batch_state"], "complete");
+        for samples in [
+            &error.details["steps"][0]["detail"]["window_order_samples"],
+            &error.details["detail"]["steps"][0]["detail"]["window_order_samples"],
+        ] {
+            let arr = samples
+                .as_array()
+                .expect("complete batch window_raised must preserve step window_order_samples");
+            let first = arr
+                .iter()
+                .find(|s| s["window_raised"] == true)
+                .expect("first raise must be present");
+            assert_eq!(first["stage"], "after_key", "{arr:?}");
+            assert_eq!(first["index"], 1, "{arr:?}");
+            assert_eq!(first["overtaken_frontmost_windows"], json!([300]));
+            assert_eq!(first["raised_target_windows"], json!([1001]));
+            assert!(
+                arr.last().is_some_and(|s| s["stage"] == "after_settle"),
+                "{arr:?}"
+            );
+        }
+    }
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+        let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+            below.clone(),
+            below.clone(),
+            raised.clone(),
+            raised.clone(),
+            raised.clone(),
+        ]);
+        let missing_window_click = BatchItem::Act {
+            target: ActTarget::Point {
+                point: ShotPointTarget {
+                    x: 20.0,
+                    y: 30.0,
+                    window: Bounds {
+                        x: 100.0,
+                        y: 100.0,
+                        w: 800.0,
+                        h: 632.0,
+                    },
+                    window_id: Some(9999),
+                },
+            },
+            op: ActionOp::Click,
+            value: None,
+            scroll: None,
+            input: InputMode::Human,
+        };
+        let error = f
+            .adapter
+            .act_batch(request(&f, vec![type_item("ghi"), missing_window_click]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.details["reason"], "window_raised", "{error:?}");
+        assert_eq!(error.details["batch_state"], "partial", "{error:?}");
+        let arr = error.details["steps"][0]["detail"]["window_order_samples"]
+            .as_array()
+            .expect("partial batch window_raised must preserve prior key step samples");
+        let first = arr
+            .iter()
+            .find(|s| s["window_raised"] == true)
+            .expect("first raise must be present");
+        assert_eq!(first["stage"], "after_key", "{arr:?}");
+        assert_eq!(first["index"], 1, "{arr:?}");
+        assert!(
+            arr.last().is_some_and(|s| s["stage"] == "after_settle"),
+            "{arr:?}"
+        );
+    }
+}

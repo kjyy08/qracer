@@ -166,18 +166,22 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                 };
             let after_focus = (|| -> Step<HumanDone> {
                 let pid = job.pid;
+                let mut clear_samples: Vec<Value> = Vec::new();
                 let (cleared_by, length) = if job.toolkit == Toolkit::Flutter {
                     // Posted cmd+a does not select in a Flutter field, and its
                     // editing element comes and goes between key events, so the
                     // selection is made without reading it; the value read back
                     // at the end decides.
-                    let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                    let (d1, act1) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                    merge_key_samples(&mut clear_samples, &d1);
                     used = act1.used.or(used);
-                    let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+shift+up")?;
+                    let (d2, act2) = keys_on(world, job, ActionOp::Key, "cmd+shift+up")?;
+                    merge_key_samples(&mut clear_samples, &d2);
                     used = act2.used.or(used);
                     ("end_then_select_to_start", None)
                 } else {
-                    let (_, act1) = keys_on(world, job, ActionOp::Key, "cmd+a")?;
+                    let (d1, act1) = keys_on(world, job, ActionOp::Key, "cmd+a")?;
+                    merge_key_samples(&mut clear_samples, &d1);
                     used = act1.used.or(used);
                     let held = ax::text_attribute(&el, "AXValue")
                         .ok()
@@ -191,10 +195,12 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     {
                         "select_all"
                     } else {
-                        let (_, act2) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                        let (d2, act2) = keys_on(world, job, ActionOp::Key, "cmd+down")?;
+                        merge_key_samples(&mut clear_samples, &d2);
                         used = act2.used.or(used);
                         for _ in 0..length {
-                            let (_, act3) = keys_on(world, job, ActionOp::Key, "delete")?;
+                            let (d3, act3) = keys_on(world, job, ActionOp::Key, "delete")?;
+                            merge_key_samples(&mut clear_samples, &d3);
                             used = act3.used.or(used);
                         }
                         "end_and_delete"
@@ -206,7 +212,11 @@ fn human_sync_inner(world: &mut World, job: &mut HumanJob) -> Step<HumanDone> {
                     if cleared_by != "empty" && cleared_by != "end_and_delete" {
                         keys_on(world, job, ActionOp::Key, "delete")?
                     } else {
-                        (json!({}), ActivationEffect::unchanged(job.synthetic_active))
+                        let mut detail = json!({});
+                        if !clear_samples.is_empty() {
+                            detail["window_order_samples"] = json!(clear_samples);
+                        }
+                        (detail, ActivationEffect::unchanged(job.synthetic_active))
                     }
                 } else {
                     let (detail, activation) = type_text_for_replace(world, job, &value)?;
@@ -429,6 +439,36 @@ fn unreachable(error: &Error) -> Option<String> {
     UNREACHABLE.contains(&reason).then(|| reason.to_owned())
 }
 
+fn merge_key_samples(merged: &mut Vec<Value>, step_detail: &Value) {
+    let Some(samples) = step_detail
+        .get("window_order_samples")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let cap = policy::MAX_WINDOW_ORDER_SAMPLES - 1;
+    for sample in samples {
+        let raised = sample["window_raised"] == true;
+        let prev_raised = merged.last().is_some_and(|s| s["window_raised"] == true);
+        if merged.is_empty() || raised != prev_raised {
+            if merged.len() < cap {
+                merged.push(sample.clone());
+            }
+        } else if merged.len() >= 2 && sample["stage"] == "after_key" {
+            let tail_is_same_state = merged
+                .get(merged.len() - 2)
+                .is_some_and(|prev| prev["window_raised"] == sample["window_raised"]);
+            if tail_is_same_state {
+                *merged.last_mut().unwrap() = sample.clone();
+            } else if merged.len() < cap {
+                merged.push(sample.clone());
+            }
+        } else if merged.len() < cap && sample["stage"] == "after_key" {
+            merged.push(sample.clone());
+        }
+    }
+}
+
 /// Keys to the app, with the element focused first by `act_sync` if the
 /// click did not focus it.
 fn keys_on(
@@ -443,18 +483,20 @@ fn keys_on(
     };
     let (detail, activation) = act_sync_with_baseline(
         world,
-        job.key,
-        job.generation,
-        job.element,
-        op,
-        Some(value),
-        chord.as_ref(),
-        job.pid,
-        job.toolkit,
-        InputMode::Human,
-        job.synthetic_active,
-        job.tracker.clone(),
-        job.window_order_baseline.clone(),
+        ElementAction {
+            key: job.key,
+            generation: job.generation,
+            element: job.element,
+            op,
+            value: Some(value),
+            chord: chord.as_ref(),
+            pid: job.pid,
+            toolkit: job.toolkit,
+            input: InputMode::Human,
+            synthetic_active: job.synthetic_active,
+            tracker: job.tracker.clone(),
+            window_order_baseline: job.window_order_baseline.clone(),
+        },
     )?;
     job.synthetic_active = activation.steady;
     Ok((detail, activation))

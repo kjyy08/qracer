@@ -910,7 +910,7 @@ impl MacosAdapter {
             started: deliver_started,
         };
         let (mut detail, path, fallback_reason) = self
-            .deliver_entry_with_baseline(
+            .deliver_entry(
                 live,
                 req,
                 plan,
@@ -1026,18 +1026,6 @@ impl MacosAdapter {
     /// `observe_effect` a pointer action does not wait to see the window
     /// change unless the app needs that wait to take the input.
     async fn deliver_entry(
-        &self,
-        live: &mut Live,
-        req: &ActRequest,
-        plan: EntryPlan,
-        covered_flutter: bool,
-        observe_effect: bool,
-    ) -> Result<(Value, InputMode, Option<String>)> {
-        self.deliver_entry_with_baseline(live, req, plan, covered_flutter, observe_effect, None)
-            .await
-    }
-
-    async fn deliver_entry_with_baseline(
         &self,
         live: &mut Live,
         req: &ActRequest,
@@ -1229,18 +1217,20 @@ impl MacosAdapter {
                 let gate = input::DeliveryGate::open(key, stamp.pid);
                 let result = act_sync_with_baseline(
                     world,
-                    key,
-                    generation,
-                    element,
-                    op,
-                    value.as_deref(),
-                    chord.as_ref(),
-                    stamp.pid,
-                    toolkit,
-                    input,
-                    synthetic_active,
-                    Some(job_tracker),
-                    window_order_baseline,
+                    ElementAction {
+                        key,
+                        generation,
+                        element,
+                        op,
+                        value: value.as_deref(),
+                        chord: chord.as_ref(),
+                        pid: stamp.pid,
+                        toolkit,
+                        input,
+                        synthetic_active,
+                        tracker: Some(job_tracker),
+                        window_order_baseline,
+                    },
                 );
                 (result, gate.sent())
             })
@@ -2251,6 +2241,37 @@ impl ActivationEffect {
     }
 }
 
+struct ElementAction<'a> {
+    key: u64,
+    generation: u64,
+    element: u32,
+    op: ActionOp,
+    value: Option<&'a str>,
+    chord: Option<&'a keys::Chord>,
+    pid: i32,
+    toolkit: Toolkit,
+    input: InputMode,
+    synthetic_active: Option<input::Window>,
+    tracker: Option<crate::activation::ActivationTracker>,
+    window_order_baseline: Option<WindowOrderBaseline>,
+}
+
+struct KeyDelivery<'a> {
+    el: &'a CFRetained<AXUIElement>,
+    what: &'a str,
+    op: ActionOp,
+    text: &'a str,
+    chord: Option<&'a keys::Chord>,
+    pid: i32,
+    toolkit: Toolkit,
+    app_frontmost: bool,
+    input: InputMode,
+    confirm: TextConfirm,
+    synthetic_active: Option<input::Window>,
+    tracker: Option<crate::activation::ActivationTracker>,
+    window_order_baseline: Option<WindowOrderBaseline>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn act_sync(
     world: &mut World,
@@ -2268,6 +2289,28 @@ fn act_sync(
 ) -> Step<(Value, ActivationEffect)> {
     act_sync_with_baseline(
         world,
+        ElementAction {
+            key,
+            generation,
+            element,
+            op,
+            value,
+            chord,
+            pid,
+            toolkit,
+            input,
+            synthetic_active,
+            tracker,
+            window_order_baseline: None,
+        },
+    )
+}
+
+fn act_sync_with_baseline(
+    world: &mut World,
+    action: ElementAction<'_>,
+) -> Step<(Value, ActivationEffect)> {
+    let ElementAction {
         key,
         generation,
         element,
@@ -2279,26 +2322,8 @@ fn act_sync(
         input,
         synthetic_active,
         tracker,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn act_sync_with_baseline(
-    world: &mut World,
-    key: u64,
-    generation: u64,
-    element: u32,
-    op: ActionOp,
-    value: Option<&str>,
-    chord: Option<&keys::Chord>,
-    pid: i32,
-    toolkit: Toolkit,
-    input: InputMode,
-    synthetic_active: Option<input::Window>,
-    tracker: Option<crate::activation::ActivationTracker>,
-    window_order_baseline: Option<WindowOrderBaseline>,
-) -> Step<(Value, ActivationEffect)> {
+        window_order_baseline,
+    } = action;
     let el = world.element(key, generation, element)?;
     let what = format!("{} on e{element}", op.as_str());
     let what = what.as_str();
@@ -2392,23 +2417,24 @@ fn act_sync_with_baseline(
                     app_frontmost,
                     synthetic_active,
                     tracker,
+                    window_order_baseline,
                 )
             }
-            ActionOp::TypeText | ActionOp::Key => post_keys_with_baseline(
-                &el,
+            ActionOp::TypeText | ActionOp::Key => post_keys_with_baseline(KeyDelivery {
+                el: &el,
                 what,
                 op,
-                value.unwrap_or_default(),
+                text: value.unwrap_or_default(),
                 chord,
                 pid,
                 toolkit,
-                world.frontmost_pid() == Some(pid),
+                app_frontmost: world.frontmost_pid() == Some(pid),
                 input,
-                TextConfirm::ChangedAndContains,
+                confirm: TextConfirm::ChangedAndContains,
                 synthetic_active,
                 tracker,
                 window_order_baseline,
-            ),
+            }),
             ActionOp::Raise => Err(Failure::Other(Error::new(
                 ErrorCode::Unsupported,
                 "raising a macOS window is unsupported",
@@ -2435,6 +2461,7 @@ enum TextConfirm {
     CallerVerifiesFocused,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn post_keys(
     el: &CFRetained<AXUIElement>,
@@ -2450,7 +2477,7 @@ fn post_keys(
     synthetic_active: Option<input::Window>,
     tracker: Option<crate::activation::ActivationTracker>,
 ) -> Step<(Value, ActivationEffect)> {
-    post_keys_with_baseline(
+    post_keys_with_baseline(KeyDelivery {
         el,
         what,
         op,
@@ -2463,26 +2490,26 @@ fn post_keys(
         confirm,
         synthetic_active,
         tracker,
-        None,
-    )
+        window_order_baseline: None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn post_keys_with_baseline(
-    el: &CFRetained<AXUIElement>,
-    what: &str,
-    op: ActionOp,
-    text: &str,
-    chord: Option<&keys::Chord>,
-    pid: i32,
-    toolkit: Toolkit,
-    app_frontmost: bool,
-    input: InputMode,
-    confirm: TextConfirm,
-    synthetic_active: Option<input::Window>,
-    tracker: Option<crate::activation::ActivationTracker>,
-    window_order_baseline: Option<WindowOrderBaseline>,
-) -> Step<(Value, ActivationEffect)> {
+fn post_keys_with_baseline(delivery: KeyDelivery<'_>) -> Step<(Value, ActivationEffect)> {
+    let KeyDelivery {
+        el,
+        what,
+        op,
+        text,
+        chord,
+        pid,
+        toolkit,
+        app_frontmost,
+        input,
+        confirm,
+        synthetic_active,
+        tracker,
+        window_order_baseline,
+    } = delivery;
     let _encoding = input::ModifierEncodingGuard::new(toolkit);
     let steady_active = tracker
         .as_ref()
@@ -2730,21 +2757,21 @@ fn type_text_for_replace(
     let app_frontmost = world.frontmost_pid() == Some(job.pid);
     let what = format!("set-value on e{}", job.element);
     window_guard::checked(&el, &what, || {
-        post_keys_with_baseline(
-            &el,
-            &what,
-            ActionOp::TypeText,
+        post_keys_with_baseline(KeyDelivery {
+            el: &el,
+            what: &what,
+            op: ActionOp::TypeText,
             text,
-            None,
-            job.pid,
-            job.toolkit,
+            chord: None,
+            pid: job.pid,
+            toolkit: job.toolkit,
             app_frontmost,
-            InputMode::Human,
-            TextConfirm::CallerVerifies,
-            job.synthetic_active,
-            job.tracker.clone(),
-            job.window_order_baseline.clone(),
-        )
+            input: InputMode::Human,
+            confirm: TextConfirm::CallerVerifies,
+            synthetic_active: job.synthetic_active,
+            tracker: job.tracker.clone(),
+            window_order_baseline: job.window_order_baseline.clone(),
+        })
     })
 }
 

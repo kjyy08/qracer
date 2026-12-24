@@ -316,6 +316,71 @@ fn interrupted_preserves_post_action_guard_phase_for_complete_and_partial_batche
     assert_eq!(partial.details["count"], 2);
 }
 
+/// Harm if it fails: `BatchStep::facts` either drops safe `window_order_samples`
+/// from batch errors or leaks sensitive fields like `value_after` / `events`.
+#[test]
+fn batch_step_facts_preserves_window_order_samples_without_leaking_sensitive_detail() {
+    let click_step = BatchStep {
+        index: 0,
+        op: BatchOp::Act(ActionOp::Click),
+        status: StepStatus::Dispatched,
+        started_ms: 0,
+        ended_ms: 5,
+        input_class: Some(InputClass::TargetedInput),
+        input_path: Some(InputMode::Human),
+        fallback_reason: None,
+        foreground_switched: false,
+        detail: json!({"at": {"x": 10, "y": 20}}),
+    };
+    assert!(click_step.facts().get("detail").is_none());
+
+    let secret = "BATCH-FACTS-SECRET-42";
+    let typed_step = BatchStep {
+        index: 1,
+        op: BatchOp::Act(ActionOp::TypeText),
+        status: StepStatus::Dispatched,
+        started_ms: 5,
+        ended_ms: 50,
+        input_class: Some(InputClass::TargetedInput),
+        input_path: Some(InputMode::Human),
+        fallback_reason: None,
+        foreground_switched: false,
+        detail: json!({
+            "value_after": secret,
+            "events": [{"type": "keyDown", "key_code": 0}],
+            "window_order_samples": [
+                {
+                    "stage": "after_key",
+                    "index": 0,
+                    "t_ms": 12,
+                    "window_raised": true,
+                    "overtaken_frontmost_windows": [300],
+                    "raised_target_windows": [1001],
+                    "typed_char": secret,
+                }
+            ],
+        }),
+    };
+    let facts = typed_step.facts();
+    let text = facts.to_string();
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains("value_after"), "{text}");
+    assert!(!text.contains("keyDown"), "{text}");
+    assert_eq!(
+        facts["detail"]["window_order_samples"],
+        json!([
+            {
+                "stage": "after_key",
+                "index": 0,
+                "t_ms": 12,
+                "window_raised": true,
+                "overtaken_frontmost_windows": [300],
+                "raised_target_windows": [1001],
+            }
+        ])
+    );
+}
+
 type Step = fn(&mut Vec<u64>, Delivery) -> Result<Option<ActOutcome>>;
 
 struct Script {

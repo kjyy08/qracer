@@ -2513,7 +2513,7 @@ async fn timeout_after_flutter_background_activation_still_restores_on_cleanup()
     adapter_short.key = f.adapter.key;
     let mut live_taken = f.adapter.live.lock().await.take().unwrap();
     let err = adapter_short
-        .deliver_entry(&mut live_taken, &req, plan, false, false)
+        .deliver_entry(&mut live_taken, &req, plan, false, false, None)
         .await
         .unwrap_err();
     assert_eq!(err.details["reason"], "ax_queue_timeout", "{err:?}");
@@ -3138,5 +3138,146 @@ async fn human_type_text_records_window_order_samples_on_success_and_window_rais
         assert_eq!(first_raised["index"], 2);
         assert_eq!(first_raised["overtaken_frontmost_windows"], json!([300]));
         assert_eq!(first_raised["raised_target_windows"], json!([1001]));
+    }
+}
+
+/// Harm if it fails: clearing a field via `set-value ""` on the
+/// `end_and_delete` branch discards key-event `window_order_samples` and
+/// misses `after_settle`.
+#[tokio::test]
+async fn human_set_value_empty_via_end_and_delete_preserves_window_order_samples() {
+    let f = Harness::new(Some(1), Some(5), false).await;
+    let owner_pid = (std::process::id() as i32) + 99;
+    let below = policy::Reading {
+        frontmost: Some(owner_pid),
+        key_focus: Some(owner_pid),
+        pointer: Some((10.0, 10.0)),
+        global_events: Some(0),
+        other_pointer_events: Some(0),
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: false,
+            windows_above_target: 2,
+            frontmost_windows_above_target: vec![300],
+            frontmost_windows_below_target: vec![],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![300],
+                frontmost_windows_below: vec![],
+            }],
+        }),
+    };
+    let raised = policy::Reading {
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: true,
+            windows_above_target: 0,
+            frontmost_windows_above_target: vec![],
+            frontmost_windows_below_target: vec![300],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![],
+                frontmost_windows_below: vec![300],
+            }],
+        }),
+        ..below.clone()
+    };
+
+    ax::run(Duration::from_secs(2), "setup end_and_delete field", |_| {
+        ax::fake::with(|s| {
+            s.put_text(3, "AXRole", "AXTextField");
+            s.put_text(3, "AXValue", "ab");
+            s.put_text(5, "AXRole", "AXTextField");
+            s.put_text(5, "AXValue", "");
+            s.focus = Some(5);
+        })
+        .unwrap();
+        let field = ax::fake::with(|s| s.nodes[3].clone()).unwrap();
+        ax::set_attribute(&field, "AXFocused", CFBoolean::new(true)).unwrap();
+    })
+    .await
+    .unwrap();
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), below.clone()]);
+        let outcome = f
+            .adapter
+            .act(qracer_core::adapter::ActRequest {
+                session: f.context.clone(),
+                state: Value::Null,
+                generation: 1,
+                target: ActTarget::Element { element: 4 },
+                op: ActionOp::SetValue,
+                value: Some(String::new()),
+                focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+                to: None,
+                scroll: None,
+                input: InputMode::Human,
+                fallback: true,
+                observe_effect: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.detail["cleared_by"], "end_and_delete");
+        let samples = outcome.detail["window_order_samples"]
+            .as_array()
+            .expect("set-value empty end_and_delete must keep window_order_samples");
+        assert!(
+            samples.iter().any(|s| s["stage"] == "after_key"),
+            "{samples:?}"
+        );
+        assert!(
+            samples.last().is_some_and(|s| s["stage"] == "after_settle"),
+            "{samples:?}"
+        );
+    }
+
+    {
+        let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+        let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            below.clone(),
+            raised.clone(),
+            raised.clone(),
+            raised.clone(),
+        ]);
+        let error = f
+            .adapter
+            .act(qracer_core::adapter::ActRequest {
+                session: f.context.clone(),
+                state: Value::Null,
+                generation: 1,
+                target: ActTarget::Element { element: 4 },
+                op: ActionOp::SetValue,
+                value: Some(String::new()),
+                focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+                to: None,
+                scroll: None,
+                input: InputMode::Human,
+                fallback: true,
+                observe_effect: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.details["reason"], "window_raised", "{error:?}");
+        let samples = error.details["detail"]["window_order_samples"]
+            .as_array()
+            .expect("end_and_delete window_raised must keep window_order_samples");
+        let first = samples
+            .iter()
+            .find(|s| s["window_raised"] == true)
+            .expect("first raise must be captured during delete keys");
+        assert_eq!(first["stage"], "after_key", "{samples:?}");
+        assert_eq!(first["overtaken_frontmost_windows"], json!([300]));
+        assert_eq!(first["raised_target_windows"], json!([1001]));
+        assert!(
+            samples.last().is_some_and(|s| s["stage"] == "after_settle"),
+            "{samples:?}"
+        );
     }
 }

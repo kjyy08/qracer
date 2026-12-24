@@ -457,3 +457,95 @@ async fn a_field_that_takes_a_selection_only_when_focused_is_focused_first() {
     done.result.unwrap();
     assert_eq!(done.value.as_deref(), Some("값=old; 값=new;"));
 }
+
+/// Harm if it fails: keyboard `replace-text` drops the pre-focus baseline from
+/// `act_on` or omits `window_order_samples` when `text::verify` fails with
+/// `text_not_verified`.
+#[tokio::test]
+async fn keyboard_replace_text_preserves_baseline_and_reports_samples_on_text_not_verified() {
+    let f = Harness::new(Some(1), None, false).await;
+    let owner_pid = (std::process::id() as i32) + 99;
+    let below = policy::Reading {
+        frontmost: Some(owner_pid),
+        key_focus: Some(owner_pid),
+        pointer: Some((10.0, 10.0)),
+        global_events: Some(0),
+        other_pointer_events: Some(0),
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: false,
+            windows_above_target: 2,
+            frontmost_windows_above_target: vec![300],
+            frontmost_windows_below_target: vec![],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![300],
+                frontmost_windows_below: vec![],
+            }],
+        }),
+    };
+    let raised = policy::Reading {
+        window_order: Some(policy::WindowOrder {
+            target_window: 1001,
+            frontmost_window: 300,
+            target_above_frontmost: true,
+            windows_above_target: 0,
+            frontmost_windows_above_target: vec![],
+            frontmost_windows_below_target: vec![300],
+            target_windows: vec![policy::TargetWindowOrder {
+                window: 1001,
+                frontmost_windows_above: vec![],
+                frontmost_windows_below: vec![300],
+            }],
+        }),
+        ..below.clone()
+    };
+
+    ax::run(Duration::from_secs(2), "setup replace-text field", |_| {
+        ax::fake::with(|state| {
+            state.put_text(NODE, "AXRole", "AXTextArea");
+            state.put_text(NODE, "AXSubrole", "");
+            state.put_text(NODE, "AXValue", "값=old; 값=keep;");
+            state.typing_target = None;
+        })
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let _readings = crate::guard::test_input::Readings::queue([below.clone(), raised.clone()]);
+    let _samples = crate::guard::test_input::WindowOrderSamples::queue([
+        raised.clone(),
+        raised.clone(),
+        raised.clone(),
+    ]);
+    let error = f
+        .adapter
+        .act(qracer_core::adapter::ActRequest {
+            session: f.context.clone(),
+            state: Value::Null,
+            generation: 1,
+            target: ActTarget::Element { element: FIELD },
+            op: ActionOp::ReplaceText,
+            value: Some(json!({"text": "old", "prefix": "값=", "with": "s3cret"}).to_string()),
+            focus_policy: qracer_core::adapter::FocusPolicy::Strict,
+            to: None,
+            scroll: None,
+            input: InputMode::Human,
+            fallback: true,
+            observe_effect: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.details["reason"], "text_not_verified", "{error:?}");
+    assert_eq!(error.details["text_delivery"], "keyboard");
+    assert!(!shown(&error).contains("s3cret"));
+    let samples = error.details["window_order_samples"]
+        .as_array()
+        .expect("replace-text text_not_verified must carry window_order_samples");
+    assert_eq!(samples[0]["stage"], "after_focus", "{samples:?}");
+    assert_eq!(samples[0]["window_raised"], true, "{samples:?}");
+    assert_eq!(samples[0]["overtaken_frontmost_windows"], json!([300]));
+    assert_eq!(samples[0]["raised_target_windows"], json!([1001]));
+}

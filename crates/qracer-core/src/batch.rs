@@ -442,11 +442,17 @@ pub struct BatchStep {
 }
 
 impl BatchStep {
-    /// The step without the adapter's detail: what may stand in an error.
+    /// The step without sensitive adapter detail, keeping only privacy-safe
+    /// `window_order_samples` when present: what may stand in an error.
     pub fn facts(&self) -> Value {
         let mut step = json!(self);
         if let Some(fields) = step.as_object_mut() {
-            fields.remove("detail");
+            let safe_detail = crate::privacy::keep_window_order_samples(&self.detail);
+            if safe_detail.is_null() {
+                fields.remove("detail");
+            } else {
+                fields.insert("detail".to_owned(), safe_detail);
+            }
         }
         step
     }
