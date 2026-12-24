@@ -1,6 +1,7 @@
 use qracer_core::profile::trust::{Approval, TrustEntry, TrustLedger, sha256_hex};
 
 use super::*;
+use crate::daemon_env::allowed_names;
 
 const PROFILE: &str = r#"
 schema_version = 1
@@ -48,8 +49,8 @@ fn fixture(profile: &str) -> Fixture {
         .unwrap();
     let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let table =
-        SandboxTable::new(home.clone()).with_owned(Arc::new(OwnedLedger::new(home.owned_path())));
+    let table = SandboxTable::new(home.clone(), allowed_names(&home))
+        .with_owned(Arc::new(OwnedLedger::new(home.owned_path())));
     Fixture {
         _temp: temp,
         home,

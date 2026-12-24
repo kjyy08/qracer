@@ -227,7 +227,8 @@ started the daemon: the built-in names (`PATH`, `HOME`, `LANG`, `LC_*`,
 `TMPDIR` and others, see `docs/protocol.md`), `[daemon] inherit_env` of the
 user config, and the `inherit_env` names of the profiles trusted when the
 daemon started. A profile trusted while the daemon runs gets its other
-names after `qracer daemon stop`. The working directory (`cwd`) is relative to the
+names after `qracer daemon stop`; until then `sandbox up` and `prepare`
+warn with `inherit_env_unavailable` (`details.names`). The working directory (`cwd`) is relative to the
 workspace and defaults to it.
 Output goes to `logs/<step>.log`; a log is opened only as a regular file
 in a real `logs/` directory and never through a link (Unix

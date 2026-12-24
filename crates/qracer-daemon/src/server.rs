@@ -22,6 +22,7 @@ use tokio::io::BufReader;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::daemon_env::allowed_names;
 use crate::frame::{read_frame, write_frame};
 use crate::home::Home;
 use crate::owned::OwnedLedger;
@@ -344,6 +345,14 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
         "daemon listening"
     );
 
+    let allowed_env = allowed_names(&home);
+    for problem in &allowed_env.problems {
+        tracing::warn!(
+            problem = problem.as_str(),
+            event = "daemon_env_incomplete",
+            "a user config or profile added nothing to the daemon's allowlist"
+        );
+    }
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let owned = Arc::new(OwnedLedger::new(home.owned_path()));
     let daemon = Arc::new(Daemon {
@@ -351,7 +360,7 @@ pub async fn serve(options: ServeOptions, registry: AdapterRegistry) -> io::Resu
             .with_version(options.version.clone())
             .with_previous_daemon(lifecycle.previous_unclean())
             .with_owned(Arc::clone(&owned)),
-        sandboxes: SandboxTable::new(home.clone()).with_owned(owned),
+        sandboxes: SandboxTable::new(home.clone(), allowed_env).with_owned(owned),
         recovered,
         options,
         started: Instant::now(),

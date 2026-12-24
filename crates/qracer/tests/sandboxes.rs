@@ -650,3 +650,41 @@ fn a_trusted_profile_inherit_env_reaches_its_programs() {
     );
     home.ok(&["sandbox", "down", &id]);
 }
+
+const LATE: &str = r#"schema_version = 1
+platforms = ["macos", "linux"]
+adapter = "fake"
+
+[isolation]
+inherit_env = ["PATH", "LC_ALL", "LATE_VAR"]
+
+[services.api]
+command = ["/bin/sh", "-c", "echo \"got=$LATE_VAR\"; exec /bin/sleep 60"]
+"#;
+
+/// Harm if it fails: a profile trusted while the daemon runs names a
+/// variable the daemon did not get at start, and its service silently runs
+/// without it.
+#[test]
+fn a_profile_trusted_after_the_daemon_started_warns_about_inherit_env() {
+    let home = TestHome::new().with_env("LATE_VAR", "yes");
+    home.prepare_fake("demo");
+    assert!(home.daemon_pid().is_some());
+    let workspace = trusted_with(&home, LATE);
+    let up = home.ok(&["sandbox", "up", "app", "--workspace", s(&workspace)]);
+    let warnings = up["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{up:#}");
+    assert_eq!(warnings[0]["code"], "inherit_env_unavailable");
+    assert_eq!(
+        warnings[0]["details"]["names"],
+        serde_json::json!(["LATE_VAR"])
+    );
+    assert!(
+        warnings[0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("daemon stop")
+    );
+    let id = up["id"].as_str().unwrap().to_owned();
+    home.ok(&["sandbox", "down", &id]);
+}

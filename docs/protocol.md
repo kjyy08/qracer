@@ -474,8 +474,11 @@ A snapshot reply adds `private_window` once per session when a native window
 tree shows a private browsing window; the session is then protected.
 `sandbox_up` (and a `prepare` that starts or binds a sandbox) adds
 `profile_template_drifted` when the workspace's template no longer has the
-trusted bytes, and `unsupported_isolation` when the platform cannot enforce
-a requested isolation (Windows and Linux network restriction); see
+trusted bytes, `unsupported_isolation` when the platform cannot enforce
+a requested isolation (Windows and Linux network restriction), and
+`inherit_env_unavailable` when `[isolation] inherit_env` names variables
+the daemon did not get when it started (a profile trusted while it runs;
+`details.names`, `hint`: stop the daemon and run the command again); see
 `docs/profiles.md`.
 
 ### Sessions on a sandbox

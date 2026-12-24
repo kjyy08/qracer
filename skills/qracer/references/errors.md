@@ -16,6 +16,7 @@ If a result has a top-level `warnings` array, read it first. Each entry has `cod
 | `requires_unchecked` | The `requires` (preconditions such as being logged in) of a `map run` scene were not checked | Check the preconditions yourself and note them in the report |
 | `private_window` | A private browsing window is visible, so the session was protected automatically | `protect end` only when the user has judged that the window shows nothing sensitive |
 | `screen_recording_indicator` | OS capture turned on the recording indicator | Note in the report that the indicator was visible to the user |
+| `inherit_env_unavailable` | `[isolation] inherit_env` of the profile names variables the daemon did not get when it started (`details.names`), usually because the profile was trusted while the daemon ran; its programs run without them | `qracer daemon stop` when no session is open, then run the command again |
 
 ## Error codes
 

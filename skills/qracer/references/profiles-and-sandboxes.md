@@ -45,4 +45,5 @@ qracer sandbox prune [--older-than 24h]                  # clean up leftover fol
 
 - macOS: home and temporary folders are redirected into the sandbox. `network = "loopback-only"` uses Seatbelt to allow only localhost and Unix sockets inside the sandbox (no DNS: use `127.0.0.1`). Mach and XPC services are not blocked. Without `sandbox-exec`, it fails with `sandbox_failed` (`reason: sandbox_unavailable`).
 - Windows and Linux: network restrictions cannot be enforced; an `unsupported_isolation` warning says so. Copy it into the report as is.
+- `[isolation] inherit_env` takes values from the daemon, which gets only allowlisted variables of the command that started it (`--reference errors`, Daemon) plus the `inherit_env` names of the profiles trusted at that moment. A profile trusted while the daemon runs gets an `inherit_env_unavailable` warning for its other names; stop the daemon when no session is open and run the command again.
 - `keychain = "ephemeral"` works only on macOS and does not change the user's keychain search list.

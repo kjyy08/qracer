@@ -21,10 +21,11 @@ pub enum WarningCode {
     PrivateWindow,
     ProfileTemplateDrifted,
     UnsupportedIsolation,
+    InheritEnvUnavailable,
 }
 
 impl WarningCode {
-    pub const ALL: [WarningCode; 15] = [
+    pub const ALL: [WarningCode; 16] = [
         WarningCode::ScreenRecordingIndicator,
         WarningCode::WindowLayers,
         WarningCode::TreeCollapsed,
@@ -40,6 +41,7 @@ impl WarningCode {
         WarningCode::PrivateWindow,
         WarningCode::ProfileTemplateDrifted,
         WarningCode::UnsupportedIsolation,
+        WarningCode::InheritEnvUnavailable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -59,6 +61,7 @@ impl WarningCode {
             WarningCode::PrivateWindow => "private_window",
             WarningCode::ProfileTemplateDrifted => "profile_template_drifted",
             WarningCode::UnsupportedIsolation => "unsupported_isolation",
+            WarningCode::InheritEnvUnavailable => "inherit_env_unavailable",
         }
     }
 }

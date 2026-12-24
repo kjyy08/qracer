@@ -15,6 +15,7 @@ pub mod ports;
 pub mod service;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ use qracer_core::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::daemon_env::EnvAllowlist;
 use crate::home::Home;
 use crate::owned::OwnedLedger;
 use cache::{CacheLease, CacheStore};
@@ -877,6 +879,8 @@ impl SandboxInstance {
 /// The sandboxes of one daemon.
 pub struct SandboxTable {
     home: Home,
+    /// The variable names the daemon got when it started.
+    allowed_env: EnvAllowlist,
     ports: PortAllocator,
     store: CacheStore,
     owned: Option<Arc<OwnedLedger>>,
@@ -886,10 +890,11 @@ pub struct SandboxTable {
 }
 
 impl SandboxTable {
-    pub fn new(home: Home) -> Self {
+    pub fn new(home: Home, allowed_env: EnvAllowlist) -> Self {
         SandboxTable {
             store: CacheStore::new(home.cache_dir()),
             home,
+            allowed_env,
             ports: PortAllocator::new(),
             owned: None,
             open: Mutex::new(HashMap::new()),
@@ -968,6 +973,7 @@ impl SandboxTable {
         }
         let mut warnings = Vec::new();
         self.check_template(&params, &workspace, &mut warnings)?;
+        warnings.extend(self.check_inherit_env(&params.profile, &profile));
         let custom_policy = match (
             &profile.isolation.network,
             &profile.isolation.sandbox_template,
@@ -1146,6 +1152,36 @@ impl SandboxTable {
         warnings
             .push(Warning::new(WarningCode::ProfileTemplateDrifted, message).with_details(details));
         Ok(())
+    }
+
+    /// Names of the profile's `inherit_env` the daemon did not get when it
+    /// started (a profile trusted while it runs): a warning naming them.
+    fn check_inherit_env(&self, name: &str, profile: &ProfileConfig) -> Option<Warning> {
+        let missing: Vec<&str> = profile
+            .isolation
+            .inherit_env
+            .iter()
+            .map(String::as_str)
+            .filter(|var| {
+                !self.allowed_env.allows(OsStr::new(var)) && std::env::var_os(var).is_none()
+            })
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(
+            Warning::new(
+                WarningCode::InheritEnvUnavailable,
+                format!(
+                    "profile {name} inherits {} that the daemon did not get when it started; its programs run without them",
+                    missing.join(", ")
+                ),
+            )
+            .with_hint(
+                "run `qracer daemon stop`, then the command again: the next daemon starts with the names of every trusted profile",
+            )
+            .with_details(json!({"profile": name, "names": missing})),
+        )
     }
 
     pub async fn down(&self, params: SandboxDownParams) -> Result<SandboxDownReply> {
